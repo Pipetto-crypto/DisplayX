@@ -1,7 +1,6 @@
 #include "displayx_layer.hpp"
 
-static bool init_network_thread_once = false;
-static std::atomic_bool stopped = false;
+std::atomic_bool stopped = false;
 
 static int readFD(int& socket) {
     std::vector<char> msg_contents(1);
@@ -26,61 +25,109 @@ static int readFD(int& socket) {
 
 static void networkThreadLoop() {
 	static constexpr int RECEIVE_PRESENT_ID = 4;
+	static constexpr int MAX_EVENTS = 1024;
+
+	int n, res;
+
+	displayx_server_fd = socket(AF_UNIX, SOCK_STREAM, 0);
+
+	struct sockaddr_un addr{};
+	addr.sun_family = AF_UNIX;
+    const char *sock_name = "displayx";
+	size_t name_len = strlen(sock_name);
+	memcpy(addr.sun_path + 1, sock_name, name_len);
+	addr.sun_path[0] = '\0';
+	socklen_t len = offsetof(struct sockaddr_un, sun_path) + 1 + name_len;
+	res = connect(displayx_server_fd, (struct sockaddr *)&addr, len);
+	if (res == -1) return;
+
+	struct epoll_event event{};
 	
-	int n;
-	std::array<struct epoll_event, 1> events;
+	event.data.fd = displayx_server_fd;
+	event.events = EPOLLIN;
+	epoll_ctl(epoll_fd, EPOLL_CTL_ADD, displayx_server_fd, &event);
 	
-	while (!stopped && (n = epoll_wait(epoll_fd, events.data(), 1, -1))) {
-    	if (events[0].events & (EPOLLERR | EPOLLHUP)) {
-	    	epoll_ctl(epoll_fd, EPOLL_CTL_DEL, events[0].data.fd, nullptr);
-	    	close(events[0].data.fd);
-	        return;
-	    }
-	     
-	    if (events[0].events & EPOLLIN) {
-	    	int request_code;
-	        int size = read(events[0].data.fd, &request_code, 4);
-	        if (size <= 0)
+	event.data.fd = stop_fd;
+	event.events = EPOLLIN;
+	epoll_ctl(epoll_fd, EPOLL_CTL_ADD, stop_fd, &event);
+	
+	std::array<struct epoll_event, MAX_EVENTS> events;
+
+	Logger::log("info", "Spawning listening thread %d waiting for upcoming requests", gettid());
+	
+	while (!stopped && (n = epoll_wait(epoll_fd, events.data(), events.size(), -1))) {
+		if (stopped) {
+			Logger::log("info", "Killing listening thread %d", gettid());
+			close(displayx_server_fd);
+			return;
+		}
+		
+		for (int i = 0; i < n; i++) {
+    		if (events[i].events & (EPOLLERR | EPOLLHUP)) {
+	    		epoll_ctl(epoll_fd, EPOLL_CTL_DEL, events[i].data.fd, nullptr);
+	    		close(events[i].data.fd);
 	        	continue;
+	    	}
+	     
+	    	if (events[i].events & EPOLLIN) {
+	    		int request_code;
+	        	int size = read(events[i].data.fd, &request_code, 4);
+	        	if (size == 0) {
+	        		epoll_ctl(epoll_fd, EPOLL_CTL_DEL, events[i].data.fd, nullptr);
+	        		close(events[i].data.fd);
+	        		continue;
+	        	}
+	        	if (size < 0) {
+	        		if (errno == EAGAIN || errno == EINTR) continue;
+	        		epoll_ctl(epoll_fd, EPOLL_CTL_DEL, events[i].data.fd, nullptr);
+	        		close(events[i].data.fd);
+	        		continue;
+	        	}
 	                 
-	        switch (request_code) {
-	        	case RECEIVE_PRESENT_ID:
-	            {
-	            	uint8_t id;
-	                uint64_t presentId;
+	        	switch (request_code) {
+	        		case RECEIVE_PRESENT_ID:
+	            	{
+	            		uint8_t id;
+	                	uint64_t presentId;
 	                         
-	                read(events[0].data.fd, &id, 1);
-	                read(events[0].data.fd, &presentId, 8);
+	                	read(events[i].data.fd, &id, 1);
+	                	read(events[i].data.fd, &presentId, 8);
 
-	                auto swapchain = swapchains[id];
-	                if (!swapchain)
-	                	continue;
+	                	auto swapchain = swapchains[id];
+	                	if (!swapchain)
+	                		continue;
 
-	                {
-	                	std::unique_lock<std::mutex> lock(swapchain->presentIdMutex);
-	                 	swapchain->presentId = presentId;
-	                }
-	                swapchain->presentIdCv.notify_all();
-	                break;
-	            }    
-	            default:
-	            	break;            
-	        }
+	                	{
+	                		auto lock = std::unique_lock<std::mutex>(swapchain->mtx);
+	                		swapchain->presentId = presentId;
+	                	}
+	                
+	                	swapchain->cv.notify_all();
+	                	break;
+	            	}    
+	            	default:
+	            		break;            
+	        	}
+			}
 		}
 	}
 }
 
 __attribute__((constructor))
 static void init() {
-	if (!init_network_thread_once) {
-	  	networkListeningThread = std::thread(networkThreadLoop);
-        init_network_thread_once = true;
-    }
+	epoll_fd = epoll_create1(0);                    
+	stop_fd = eventfd(0, EFD_NONBLOCK);
+	networkListeningThread = std::thread(networkThreadLoop);
 }
 
 __attribute__((destructor))
 static void finish() {
 	stopped = true;
+	int val = 1;
+	write(stop_fd, &val, 4);
+	if (networkListeningThread.joinable()) networkListeningThread.join();
+	close(epoll_fd);
+	close(stop_fd);
 }
 
 VK_LAYER_EXPORT VkResult VKAPI_CALL
@@ -385,35 +432,21 @@ DisplayX_CreateXcbSurfaceKHR(VkInstance instance,
     						   	VkSurfaceKHR* pSurface)
 {
 	Logger::log("trace","Calling vkCreateXcbSurfaceKHR");
-
-	int res;
 	  
 	struct fake_surface *fake_surf = new struct fake_surface;
 	fake_surf->conn = pCreateInfo->connection;
-	fake_surf->window = pCreateInfo->window;
-	fake_surf->displayx_server_fd = socket(AF_UNIX, SOCK_STREAM, 0);                  
+	fake_surf->window = pCreateInfo->window;         
 	fake_surf->instance = instance;
 
-	struct sockaddr_un addr{};
-	addr.sun_family = AF_UNIX;
-	const char *sock_name = "displayx";
-	size_t name_len = strlen(sock_name);
-	memcpy(addr.sun_path + 1, sock_name, name_len);
-	addr.sun_path[0] = '\0';
-	socklen_t len = offsetof(struct sockaddr_un, sun_path) + 1 + name_len;
-	res = connect(fake_surf->displayx_server_fd, (struct sockaddr *)&addr, len);
-
-	if (res != 0) {
-		Logger::log("error", "Failed to connect to DisplayX server, res %d", res);
-		return VK_ERROR_INITIALIZATION_FAILED;
-	}
-
-	epoll_fd = epoll_create1(0);
-	struct epoll_event event{};
-	event.data.fd = fake_surf->displayx_server_fd;
-	event.events = EPOLLIN;
+	int request_code = 0;
+	int bytes_sent, bytes_read;
 	
-	epoll_ctl(epoll_fd, EPOLL_CTL_ADD, fake_surf->displayx_server_fd, &event);
+	bytes_sent = write(displayx_server_fd, &request_code, 4);
+	if (bytes_sent < 4) return VK_ERROR_INITIALIZATION_FAILED;
+
+	int result;
+	bytes_read = read(displayx_server_fd, &result, 4);
+	if (bytes_read < 4 || result != 0) return VK_ERROR_INITIALIZATION_FAILED;
 
 	*pSurface = VK_WRAP_NON_DISPATCHABLE_HANDLE(VkSurfaceKHR, fake_surf);
 
@@ -431,34 +464,21 @@ DisplayX_CreateXlibSurfaceKHR(VkInstance instance,
 								 VkSurfaceKHR *pSurface)
 {
 	Logger::log("trace", "Calling vkCreateXlibSurfaceKHR");
-
-	int res;
 	
 	struct fake_surface *fake_surf = new struct fake_surface;
 	fake_surf->conn = XGetXCBConnection(pCreateInfo->dpy);
 	fake_surf->window = pCreateInfo->window;
-	fake_surf->displayx_server_fd = socket(AF_UNIX, SOCK_STREAM, 0);
 	fake_surf->instance = instance;
-	
-	struct sockaddr_un addr{};
-	addr.sun_family = AF_UNIX;
-	const char *sock_name = "displayx";
-	size_t name_len = strlen(sock_name);
-	memcpy(addr.sun_path + 1, sock_name, name_len);
-	socklen_t len = offsetof(struct sockaddr_un, sun_path) + 1 + name_len;
-	res = connect(fake_surf->displayx_server_fd, (struct sockaddr *)&addr, len);
 
-	if (res != 0) {                                                                                    
-		Logger::log("error", "Failed to connect to DisplayX, res %d", res);                     
-		return VK_ERROR_INITIALIZATION_FAILED;                                                     
-	}
+ 	int request_code = 0;
+    int bytes_sent, bytes_read;
 
-	epoll_fd = epoll_create1(0);
-	struct epoll_event event{};
-	event.data.fd = fake_surf->displayx_server_fd;
-	event.events = EPOLLIN;
-	            
-	epoll_ctl(epoll_fd, EPOLL_CTL_ADD, fake_surf->displayx_server_fd, &event);
+    bytes_sent = write(displayx_server_fd, &request_code, 4);
+    if (bytes_sent < 4) return VK_ERROR_INITIALIZATION_FAILED;
+
+    int result;
+    bytes_read = read(displayx_server_fd, &result, 4);
+    if (bytes_read < 4 || result != 0) return VK_ERROR_INITIALIZATION_FAILED;	
 
 	*pSurface = VK_WRAP_NON_DISPATCHABLE_HANDLE(VkSurfaceKHR, fake_surf);
 
@@ -654,8 +674,6 @@ DisplayX_DestroySurfaceKHR(VkInstance instance,
 	scoped_lock l(global_lock);
 
 	Logger::log("info", "Destroying surface %p", fake_surface);
-
-	close(fake_surface->displayx_server_fd);
 	
 	delete fake_surface;
 }
@@ -714,10 +732,10 @@ DisplayX_CreateSwapchainKHR(VkDevice device,
 	swapchain->images.resize(swapchain->imageCount);
 	
 	int request_code = 1;
-	write(fake_surface->displayx_server_fd, &request_code, 4);
-	write(fake_surface->displayx_server_fd, &swapchain->id, 1);
-	write(fake_surface->displayx_server_fd, &swapchain->imageCount, 4);
-	write(fake_surface->displayx_server_fd, &swapchain->surface->window, 4);
+	write(displayx_server_fd, &request_code, 4);
+	write(displayx_server_fd, &swapchain->id, 1);
+	write(displayx_server_fd, &swapchain->imageCount, 4);
+	write(displayx_server_fd, &swapchain->surface->window, 4);
 	
 	for (uint32_t index = 0; index < swapchain->imageCount; index++) {
 		VkResult result;
@@ -812,7 +830,7 @@ DisplayX_CreateSwapchainKHR(VkDevice device,
 		if (result != VK_SUCCESS)
 			return result;
 
-		ret = AHardwareBuffer_sendHandleToUnixSocket(fake_image->ahb, swapchain->surface->displayx_server_fd);
+		ret = AHardwareBuffer_sendHandleToUnixSocket(fake_image->ahb, displayx_server_fd);
 		if (ret != 0)
 			return VK_ERROR_INITIALIZATION_FAILED;
 	
@@ -954,8 +972,8 @@ DisplayX_DestroySwapchainKHR(VkDevice device,
 	fake_swapchain->images.clear();
 
 	int request_code = 3;
-	write(fake_swapchain->surface->displayx_server_fd, &request_code, 4);
-	write(fake_swapchain->surface->displayx_server_fd, &fake_swapchain->id, 1);
+	write(displayx_server_fd, &request_code, 4);
+	write(displayx_server_fd, &fake_swapchain->id, 1);
 
 	swapchains.erase(fake_swapchain->id);
 
@@ -1038,11 +1056,11 @@ DisplayX_QueuePresentKHR(VkQueue queue,
 			present_id = presentIdInfo->pPresentIds[i];
 		}
 		
-		write(fake_swapchain->surface->displayx_server_fd, &request_code, 4);
-		write(fake_swapchain->surface->displayx_server_fd, &fake_swapchain->id, 1);
-		write(fake_swapchain->surface->displayx_server_fd, &index, 4);
-		sendFD(fake_swapchain->surface->displayx_server_fd, fence);
-		write(fake_swapchain->surface->displayx_server_fd, &present_id, 8);
+		write(displayx_server_fd, &request_code, 4);
+		write(displayx_server_fd, &fake_swapchain->id, 1);
+		write(displayx_server_fd, &index, 4);
+		sendFD(displayx_server_fd, fence);
+		write(displayx_server_fd, &present_id, 8);
 	}
 
 	close(q->fence->sync_fd);
@@ -1058,17 +1076,17 @@ DisplayX_WaitForPresentKHR(VkDevice device,
 {
 	Logger::log("trace", "Calling vkWaitForPresentKHR");
 	VK_UNWRAP_NON_DISPATCHABLE_HANDLE(swapchain, struct fake_swapchain, fake_swapchain)
-	
-	std::unique_lock<std::mutex> lock(fake_swapchain->presentIdMutex);
-	
+
 	if (fake_swapchain->presentId >= presentId || fake_swapchain->presentId == 0)
-		return VK_SUCCESS;
+    	return VK_SUCCESS;
+    	
+	auto lock = std::unique_lock<std::mutex>(fake_swapchain->mtx);
 
 	if (timeout == UINT64_MAX) {
-		fake_swapchain->presentIdCv.wait(lock, [&] { return fake_swapchain->presentId >= presentId; });
+		fake_swapchain->cv.wait(lock, [&] { return fake_swapchain->presentId >= presentId; });
 	}
 	else {
-		auto status = fake_swapchain->presentIdCv.wait_for(lock, std::chrono::nanoseconds(timeout), [&] { return fake_swapchain->presentId >= presentId; });
+		auto status = fake_swapchain->cv.wait_for(lock, std::chrono::nanoseconds(timeout), [&] { return fake_swapchain->presentId >= presentId; });
 		if (!status) {
 			Logger::log("error", "vkWaitForPresentKHR has timed out");
 			return VK_TIMEOUT;

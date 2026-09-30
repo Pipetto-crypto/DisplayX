@@ -19,6 +19,7 @@
 #include <vector>
 #include <thread>
 #include <sys/socket.h>
+#include <sys/eventfd.h>
 #include <sys/un.h>
 #include <memory>
 #include <cstring>
@@ -50,7 +51,9 @@ ID id;
 std::mutex global_lock;
 
 std::thread networkListeningThread;
+int displayx_server_fd;
 int epoll_fd;
+int stop_fd;
 
 typedef std::lock_guard<std::mutex> scoped_lock;
 
@@ -78,7 +81,6 @@ struct device {
 
 struct fake_surface {
 	VkInstance instance;
-	int displayx_server_fd;
 	xcb_connection_t *conn;
 	xcb_window_t window;
 };
@@ -102,6 +104,6 @@ struct fake_swapchain {
 	uint32_t currentImage;
 	uint8_t id;
 	uint64_t presentId;
-	std::mutex presentIdMutex;
-	std::condition_variable presentIdCv;
+	std::mutex mtx;
+	std::condition_variable cv;
 };
