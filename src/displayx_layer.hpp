@@ -91,15 +91,17 @@ struct fake_swapchain_image {
 	uint32_t width;
 	uint32_t height;
 	VkImage handle;
+	bool available;
 };
 
 struct fake_swapchain {
 	struct fake_surface *surface;
 	std::shared_ptr<struct device> device;
 	uint32_t imageCount;
-	VkFormat format;
-	VkExtent2D extent;
-	VkPresentModeKHR presentMode;
+	uint32_t width;
+	uint32_t height;
+	uint32_t presentMode;
+	uint32_t format;
 	std::vector<std::shared_ptr<struct fake_swapchain_image>> images;
 	uint32_t currentImage;
 	uint8_t id;

@@ -24,7 +24,7 @@ static int readFD(int& socket) {
 }
 
 static void networkThreadLoop() {
-	static constexpr int RECEIVE_PRESENT_ID = 4;
+	static constexpr int PRESENTATION_COMPLETE = 4;
 	static constexpr int MAX_EVENTS = 1024;
 
 	int n, res;
@@ -39,8 +39,9 @@ static void networkThreadLoop() {
 	addr.sun_path[0] = '\0';
 	socklen_t len = offsetof(struct sockaddr_un, sun_path) + 1 + name_len;
 	res = connect(displayx_server_fd, (struct sockaddr *)&addr, len);
-	if (res == -1) return;
-
+	if (res == -1) 
+		return;
+    
 	struct epoll_event event{};
 	
 	event.data.fd = displayx_server_fd;
@@ -85,26 +86,38 @@ static void networkThreadLoop() {
 	        	}
 	                 
 	        	switch (request_code) {
-	        		case RECEIVE_PRESENT_ID:
+	        		case PRESENTATION_COMPLETE:
 	            	{
 	            		uint8_t id;
 	                	uint64_t presentId;
+	                	uint32_t imageIndex;
 	                         
 	                	read(events[i].data.fd, &id, 1);
 	                	read(events[i].data.fd, &presentId, 8);
+	                	read(events[i].data.fd, &imageIndex, 4);
 
+	                	auto lock = std::unique_lock<std::mutex>(global_lock);
+	                		
 	                	auto swapchain = swapchains[id];
 	                	if (!swapchain)
 	                		continue;
 
+	                	lock.unlock();
+
 	                	{
 	                		auto lock = std::unique_lock<std::mutex>(swapchain->mtx);
-	                		swapchain->presentId = presentId;
-	                	}
+
+	                		if (presentId > -1)
+	                			swapchain->presentId = presentId;
+	                			
+	                		if (swapchain->presentMode == VK_PRESENT_MODE_FIFO_KHR)
+	                			swapchain->images[imageIndex]->available = true;
 	                
-	                	swapchain->cv.notify_all();
+	                		swapchain->cv.notify_all();
+	                	}	
+	                	
 	                	break;
-	            	}    
+	            	}
 	            	default:
 	            		break;            
 	        	}
@@ -439,14 +452,13 @@ DisplayX_CreateXcbSurfaceKHR(VkInstance instance,
 	fake_surf->instance = instance;
 
 	int request_code = 0;
-	int bytes_sent, bytes_read;
+	int bytes_sent;
 	
 	bytes_sent = write(displayx_server_fd, &request_code, 4);
-	if (bytes_sent < 4) return VK_ERROR_INITIALIZATION_FAILED;
-
-	int result;
-	bytes_read = read(displayx_server_fd, &result, 4);
-	if (bytes_read < 4 || result != 0) return VK_ERROR_INITIALIZATION_FAILED;
+	if (bytes_sent < 4) {
+		Logger::log("error", "Failed to contact server, result %d", errno);
+		return VK_ERROR_INITIALIZATION_FAILED;
+	}
 
 	*pSurface = VK_WRAP_NON_DISPATCHABLE_HANDLE(VkSurfaceKHR, fake_surf);
 
@@ -471,14 +483,13 @@ DisplayX_CreateXlibSurfaceKHR(VkInstance instance,
 	fake_surf->instance = instance;
 
  	int request_code = 0;
-    int bytes_sent, bytes_read;
+    int bytes_sent;
 
     bytes_sent = write(displayx_server_fd, &request_code, 4);
-    if (bytes_sent < 4) return VK_ERROR_INITIALIZATION_FAILED;
-
-    int result;
-    bytes_read = read(displayx_server_fd, &result, 4);
-    if (bytes_read < 4 || result != 0) return VK_ERROR_INITIALIZATION_FAILED;	
+    if (bytes_sent < 4) {
+    	Logger::log("error", "Failed to contact server, result %d", errno);
+    	return VK_ERROR_INITIALIZATION_FAILED;
+    }
 
 	*pSurface = VK_WRAP_NON_DISPATCHABLE_HANDLE(VkSurfaceKHR, fake_surf);
 
@@ -511,8 +522,8 @@ DisplayX_GetPhysicalDeviceSurfaceCapabilitiesKHR(VkPhysicalDevice physicalDevice
 	
 	VK_UNWRAP_NON_DISPATCHABLE_HANDLE(surface, struct fake_surface, fake_surface)
 	
-	pSurfaceCapabilities->minImageCount = 1;
-	pSurfaceCapabilities->maxImageCount = 1;
+	pSurfaceCapabilities->minImageCount = 4;
+	pSurfaceCapabilities->maxImageCount = 64;
 
 	xcb_get_geometry_cookie_t geom_cookie = xcb_get_geometry(fake_surface->conn, fake_surface->window);
 	xcb_get_geometry_reply_t *geom_rep = xcb_get_geometry_reply(fake_surface->conn, geom_cookie, nullptr);
@@ -542,8 +553,8 @@ DisplayX_GetPhysicalDeviceSurfaceCapabilities2KHR(VkPhysicalDevice physicalDevic
 	
 	VK_UNWRAP_NON_DISPATCHABLE_HANDLE(pInfo->surface, struct fake_surface, fake_surface)
 
-	pSurfaceCapabilities->surfaceCapabilities.minImageCount = 1;
-	pSurfaceCapabilities->surfaceCapabilities.maxImageCount = 1;
+	pSurfaceCapabilities->surfaceCapabilities.minImageCount = 4;
+	pSurfaceCapabilities->surfaceCapabilities.maxImageCount = 64;
 	
 	xcb_get_geometry_cookie_t geom_cookie = xcb_get_geometry(fake_surface->conn, fake_surface->window);
 	xcb_get_geometry_reply_t *geom_rep = xcb_get_geometry_reply(fake_surface->conn, geom_cookie, nullptr);
@@ -628,14 +639,23 @@ DisplayX_GetPhysicalDeviceSurfacePresentModesKHR(VkPhysicalDevice physicalDevice
 													VkPresentModeKHR* pPresentModes)
 {
 	Logger::log("trace", "Calling vkGetPhysicalDeviceSurfacePresentModesKHR");
+
+	const char *present_mode = getenv("DISPLAYX_PRESENT_MODE");
+	if (!present_mode) 
+		present_mode = "mailbox";
 	
 	if (pPresentModes == nullptr) {
 		*pSurfacePresentModeCount = 1;
 		return VK_SUCCESS;
 	}
 
-	*pSurfacePresentModeCount = 1;
-	pPresentModes[0] = VK_PRESENT_MODE_IMMEDIATE_KHR;
+	if (*pSurfacePresentModeCount < 1)
+		return VK_INCOMPLETE;
+
+	if (!strcmp(present_mode, "mailbox"))
+		pPresentModes[0] = VK_PRESENT_MODE_MAILBOX_KHR;
+	else
+		pPresentModes[0] = VK_PRESENT_MODE_FIFO_KHR;
 	
 	return VK_SUCCESS;
 }
@@ -647,14 +667,23 @@ DisplayX_GetPhysicalDeviceSurfacePresentModes2EXT(VkPhysicalDevice physicalDevic
 												  VkPresentModeKHR* pPresentModes)
 {
 	Logger::log("trace", "Calling vkGetPhysicalDeviceSurfacePresentModes2EXT");
-	
-	if (pPresentModes == nullptr) {
-		*pPresentModeCount = 1;
-	    return VK_SUCCESS;                                                                                          
-	}
-	
-	*pPresentModeCount = 1;                                                                                  
-	pPresentModes[0] = VK_PRESENT_MODE_IMMEDIATE_KHR;
+
+   	const char *present_mode = getenv("DISPLAYX_PRESENT_MODE");
+    if (!present_mode) 
+    	present_mode = "mailbox";
+
+    if (pPresentModes == nullptr) {
+    	*pPresentModeCount = 1;
+        return VK_SUCCESS;
+ 	}
+
+ 	if (*pPresentModeCount < 1)
+ 		return VK_INCOMPLETE;
+
+ 	if (!strcmp(present_mode, "mailbox"))
+        pPresentModes[0] = VK_PRESENT_MODE_MAILBOX_KHR;
+  	else
+        pPresentModes[0] = VK_PRESENT_MODE_FIFO_KHR;
 	
 	return VK_SUCCESS;
 }
@@ -678,20 +707,7 @@ DisplayX_DestroySurfaceKHR(VkInstance instance,
 	delete fake_surface;
 }
 
-int to_ahardwarebuffer_format(VkFormat format) {
-	switch (format) {
-		case VK_FORMAT_B8G8R8A8_UNORM:
-		case VK_FORMAT_B8G8R8A8_SRGB:
-			return AHARDWAREBUFFER_FORMAT_B8G8R8A8_UNORM;
-		case VK_FORMAT_R8G8B8A8_SRGB:
-		case VK_FORMAT_R8G8B8A8_UNORM:
-			return AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM;
-		default:
-			return AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM;
-	}
-}
-
-int pick_memory_index(VkInstance instance, VkPhysicalDevice physical, uint32_t memoryBits) {
+static int pick_memory_index(VkInstance instance, VkPhysicalDevice physical, uint32_t memoryBits) {
 	VkPhysicalDeviceMemoryProperties memoryProps{};
 	uint32_t idx;
 
@@ -703,6 +719,19 @@ int pick_memory_index(VkInstance instance, VkPhysicalDevice physical, uint32_t m
 	}
 
 	return UINT32_MAX;
+}
+
+static int to_ahardwarebuffer_format(uint32_t format) {
+	switch (format) {
+    	case VK_FORMAT_B8G8R8A8_UNORM:
+        case VK_FORMAT_B8G8R8A8_SRGB:
+            return AHARDWAREBUFFER_FORMAT_B8G8R8A8_UNORM;
+        case VK_FORMAT_R8G8B8A8_SRGB:
+        case VK_FORMAT_R8G8B8A8_UNORM:
+            return AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM;
+        default:
+            return AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM;
+    }
 }
 
 VK_LAYER_EXPORT VkResult VKAPI_CALL
@@ -719,7 +748,8 @@ DisplayX_CreateSwapchainKHR(VkDevice device,
 	struct fake_swapchain *swapchain = new struct fake_swapchain;
 	swapchain->imageCount = pCreateInfo->minImageCount;
 	swapchain->format = pCreateInfo->imageFormat;
-	swapchain->extent = pCreateInfo->imageExtent;
+	swapchain->width = pCreateInfo->imageExtent.width;
+	swapchain->height = pCreateInfo->imageExtent.height;
 	swapchain->presentMode = pCreateInfo->presentMode;
 	swapchain->device = dev;
 
@@ -736,18 +766,23 @@ DisplayX_CreateSwapchainKHR(VkDevice device,
 	write(displayx_server_fd, &swapchain->id, 1);
 	write(displayx_server_fd, &swapchain->imageCount, 4);
 	write(displayx_server_fd, &swapchain->surface->window, 4);
+	write(displayx_server_fd, &swapchain->presentMode, 4);
+	write(displayx_server_fd, &swapchain->format, 4);
+	write(displayx_server_fd, &swapchain->width, 4);
+	write(displayx_server_fd, &swapchain->height, 4);
 	
 	for (uint32_t index = 0; index < swapchain->imageCount; index++) {
 		VkResult result;
 		int ret;
 		
 		auto fake_image = std::make_shared<struct fake_swapchain_image>();
-		fake_image->width = swapchain->extent.width;
-		fake_image->height = swapchain->extent.height;
+		fake_image->width = swapchain->width;
+		fake_image->height = swapchain->height;
+		fake_image->available = true;
 
 		AHardwareBuffer_Desc desc{};
-		desc.width = swapchain->extent.width;
-		desc.height = swapchain->extent.height;
+		desc.width = swapchain->width;
+		desc.height = swapchain->height;
 		desc.format = to_ahardwarebuffer_format(swapchain->format);
 		desc.layers = 1;
 		desc.usage = AHARDWAREBUFFER_USAGE_COMPOSER_OVERLAY |
@@ -782,8 +817,8 @@ DisplayX_CreateSwapchainKHR(VkDevice device,
 			createInfo.flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_EXTENDED_USAGE_BIT;
 		
 		createInfo.imageType = VK_IMAGE_TYPE_2D;
-		createInfo.format = swapchain->format;
-		createInfo.extent = {fake_image->width, fake_image->height, 1};
+		createInfo.format = pCreateInfo->imageFormat;
+		createInfo.extent = {pCreateInfo->imageExtent.width, pCreateInfo->imageExtent.height, 1};
 		createInfo.mipLevels = 1;
 		createInfo.arrayLayers = 1;
 		createInfo.samples = VK_SAMPLE_COUNT_1_BIT;
@@ -832,7 +867,7 @@ DisplayX_CreateSwapchainKHR(VkDevice device,
 
 		ret = AHardwareBuffer_sendHandleToUnixSocket(fake_image->ahb, displayx_server_fd);
 		if (ret != 0)
-			return VK_ERROR_INITIALIZATION_FAILED;
+			return VK_ERROR_OUT_OF_HOST_MEMORY;
 	
 		swapchain->images[index] = fake_image;
 	}
@@ -882,6 +917,20 @@ DisplayX_GetSwapchainImagesKHR(VkDevice device,
 	return VK_SUCCESS;
 }
 
+static bool find_available_image(struct fake_swapchain *swapchain) {
+	for (uint32_t i = 0; i < swapchain->imageCount; ++i) {
+		auto index = (swapchain->currentImage + i) % swapchain->imageCount;
+		auto &image = swapchain->images[index];
+
+		if (image->available) {
+			swapchain->currentImage = index;
+			return true;
+		}
+	}
+
+	return false;
+}
+
 VK_LAYER_EXPORT VkResult VKAPI_CALL
 DisplayX_AcquireNextImageKHR(VkDevice device,
 								VkSwapchainKHR swapchain,
@@ -906,7 +955,25 @@ DisplayX_AcquireNextImageKHR(VkDevice device,
 	}
 
 	{
-		scoped_lock l(global_lock);
+		auto lock = std::unique_lock<std::mutex>(fake_swapchain->mtx);
+
+		if (fake_swapchain->presentMode == VK_PRESENT_MODE_FIFO_KHR) {
+			if (timeout == UINT64_MAX) {
+				fake_swapchain->cv.wait(lock, [&] { return find_available_image(fake_swapchain); });
+			}
+			else {
+				auto status = fake_swapchain->cv.wait_for(lock, std::chrono::nanoseconds(timeout), [&] { return find_available_image(fake_swapchain); });
+				if (!status) {
+					Logger::log("error", "vkAcquireNextImageKHR has timed out");
+					return VK_TIMEOUT;
+				}
+			}			
+		}
+		else {
+			auto index = fake_swapchain->currentImage;
+			fake_swapchain->images[index]->available = true;	
+		}
+
 		*pImageIndex = fake_swapchain->currentImage;
 		fake_swapchain->currentImage = (fake_swapchain->currentImage + 1) % fake_swapchain->imageCount;
 	}
@@ -935,9 +1002,29 @@ DisplayX_AcquireNextImage2KHR(VkDevice device,
 	}
 
 	{
-		scoped_lock l(global_lock);
-		*pImageIndex = fake_swapchain->currentImage;
-		fake_swapchain->currentImage = (fake_swapchain->currentImage + 1) % fake_swapchain->imageCount;
+  		auto lock = std::unique_lock<std::mutex>(fake_swapchain->mtx);
+
+    	if (fake_swapchain->presentMode == VK_PRESENT_MODE_FIFO_KHR) {
+        	auto timeout = pAcquireInfo->timeout;
+        	
+        	if (timeout == UINT64_MAX) {
+            	fake_swapchain->cv.wait(lock, [&] { return find_available_image(fake_swapchain); });
+        	}
+        	else {
+            	auto status = fake_swapchain->cv.wait_for(lock, std::chrono::nanoseconds(timeout), [&] { return find_available_image(fake_swapchain); });
+            	if (!status) {
+                	Logger::log("error", "vkAcquireNextImageKHR has timed out");
+                	return VK_TIMEOUT;
+            	}
+        	}
+    	}
+    	else {
+         	auto index = fake_swapchain->currentImage;
+            fake_swapchain->images[index]->available = true;
+    	}
+
+    	*pImageIndex = fake_swapchain->currentImage;
+    	fake_swapchain->currentImage = (fake_swapchain->currentImage + 1) % fake_swapchain->imageCount;
 	}
 	
 	return VK_SUCCESS;
@@ -965,8 +1052,8 @@ DisplayX_DestroySwapchainKHR(VkDevice device,
 	for (uint32_t index = 0; index < fake_swapchain->images.size(); index++) {
 		auto swapchain_image = fake_swapchain->images[index];
 		dev->table.FreeMemory(device, swapchain_image->memory, nullptr);
-		AHardwareBuffer_release(swapchain_image->ahb);
 		dev->table.DestroyImage(device, swapchain_image->handle, nullptr);
+		AHardwareBuffer_release(swapchain_image->ahb);
 	}
 
 	fake_swapchain->images.clear();
@@ -1046,7 +1133,8 @@ DisplayX_QueuePresentKHR(VkQueue queue,
 	q->device->table.GetFenceFdKHR(q->device->handle, &getFence, &q->fence->sync_fd);
 
 	for (uint32_t i = 0; i < pPresentInfo->swapchainCount; i++) {
-		VK_UNWRAP_NON_DISPATCHABLE_HANDLE(pPresentInfo->pSwapchains[i], struct fake_swapchain, fake_swapchain)
+		VK_UNWRAP_NON_DISPATCHABLE_HANDLE(pPresentInfo->pSwapchains[i], struct fake_swapchain, fake_swapchain);
+		
 		int request_code = 2;
 		int index = pPresentInfo->pImageIndices[i];
 		int fence = q->fence->sync_fd;
@@ -1061,6 +1149,8 @@ DisplayX_QueuePresentKHR(VkQueue queue,
 		write(displayx_server_fd, &index, 4);
 		sendFD(displayx_server_fd, fence);
 		write(displayx_server_fd, &present_id, 8);
+
+		fake_swapchain->images[index]->available = false;
 	}
 
 	close(q->fence->sync_fd);
