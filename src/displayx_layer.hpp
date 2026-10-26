@@ -83,6 +83,10 @@ struct fake_surface {
 	VkInstance instance;
 	xcb_connection_t *conn;
 	xcb_window_t window;
+	std::vector<VkSurfaceFormatKHR> formats;
+	VkPresentModeKHR presentMode;
+	uint32_t minImageCount;
+	VkExtent2D extent;
 };
 
 struct fake_swapchain_image {

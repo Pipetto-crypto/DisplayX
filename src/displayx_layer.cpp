@@ -438,11 +438,32 @@ x11_set_string_property(xcb_connection_t *conn,
 	}
 }
 
+const std::vector<VkSurfaceFormatKHR> supportedFormats = {
+	{ .format = VK_FORMAT_R8G8B8A8_UNORM, .colorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR },
+	{ .format = VK_FORMAT_B8G8R8A8_UNORM, .colorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR }
+};
+
+const std::vector<VkPresentModeKHR> supportedPresentModes = {
+	VK_PRESENT_MODE_MAILBOX_KHR,
+	VK_PRESENT_MODE_FIFO_KHR
+};
+
+static int get_min_image_count_for_present_mode(VkPresentModeKHR presentMode) {
+	switch (presentMode) {
+		case VK_PRESENT_MODE_FIFO_KHR:
+			return 2;
+		case VK_PRESENT_MODE_MAILBOX_KHR:
+			return 3;
+		default:
+			return 1;
+	}
+}
+
 VK_LAYER_EXPORT VkResult VKAPI_CALL 
 DisplayX_CreateXcbSurfaceKHR(VkInstance instance,
-    							const VkXcbSurfaceCreateInfoKHR* pCreateInfo,
-    						   	const VkAllocationCallbacks* pAllocator,
-    						   	VkSurfaceKHR* pSurface)
+    						 const VkXcbSurfaceCreateInfoKHR* pCreateInfo,
+    						 const VkAllocationCallbacks* pAllocator,
+    						 VkSurfaceKHR* pSurface)
 {
 	Logger::log("trace","Calling vkCreateXcbSurfaceKHR");
 	  
@@ -460,6 +481,39 @@ DisplayX_CreateXcbSurfaceKHR(VkInstance instance,
 		return VK_ERROR_INITIALIZATION_FAILED;
 	}
 
+	const char *displayx_surface_format = getenv("DISPLAYX_SURFACE_FORMAT");
+	for (auto format : supportedFormats) {
+		if (displayx_surface_format && !strcmp(displayx_surface_format, "rgba8") && format.format == VK_FORMAT_B8G8R8A8_UNORM) 
+			continue;
+			
+		if (displayx_surface_format && !strcmp(displayx_surface_format, "bgra8") && format.format == VK_FORMAT_B8G8R8A8_UNORM)
+			continue;
+
+		fake_surf->formats.push_back(format);
+	}
+
+	const char *displayx_present_mode = getenv("DISPLAYX_PRESENT_MODE");
+	if (!displayx_present_mode)
+		displayx_present_mode = "mailbox";
+
+	for (auto mode : supportedPresentModes) {
+		if (mode == VK_PRESENT_MODE_MAILBOX_KHR && !strcmp(displayx_present_mode, "fifo"))
+			continue;
+
+		 if (mode == VK_PRESENT_MODE_FIFO_KHR && !strcmp(displayx_present_mode, "mailbox"))
+		 	continue;
+
+		 fake_surf->presentMode = mode;
+	}
+
+	fake_surf->minImageCount = get_min_image_count_for_present_mode(fake_surf->presentMode);
+
+	xcb_get_geometry_cookie_t geom_cookie = xcb_get_geometry(fake_surf->conn, fake_surf->window);
+	xcb_get_geometry_reply_t *geom_rep = xcb_get_geometry_reply(fake_surf->conn, geom_cookie, nullptr);
+	fake_surf->extent = { .width = geom_rep->width, .height = geom_rep->height };
+
+	free(geom_rep);
+
 	*pSurface = VK_WRAP_NON_DISPATCHABLE_HANDLE(VkSurfaceKHR, fake_surf);
 
 	Logger::log("info", "Created surface %p", pSurface);
@@ -471,9 +525,9 @@ DisplayX_CreateXcbSurfaceKHR(VkInstance instance,
 
 VK_LAYER_EXPORT VkResult VKAPI_CALL
 DisplayX_CreateXlibSurfaceKHR(VkInstance instance,
-								 const VkXlibSurfaceCreateInfoKHR *pCreateInfo,
-								 const VkAllocationCallbacks* pAllocator,
-								 VkSurfaceKHR *pSurface)
+							  const VkXlibSurfaceCreateInfoKHR *pCreateInfo,
+							  const VkAllocationCallbacks* pAllocator,
+						 	  VkSurfaceKHR *pSurface)
 {
 	Logger::log("trace", "Calling vkCreateXlibSurfaceKHR");
 	
@@ -491,6 +545,39 @@ DisplayX_CreateXlibSurfaceKHR(VkInstance instance,
     	return VK_ERROR_INITIALIZATION_FAILED;
     }
 
+	const char *displayx_surface_format = getenv("DISPLAYX_SURFACE_FORMAT");
+	for (auto format : supportedFormats) {
+		if (displayx_surface_format && !strcmp(displayx_surface_format, "rgba8") && format.format == VK_FORMAT_B8G8R8A8_UNORM)
+			continue;
+
+		if (displayx_surface_format && !strcmp(displayx_surface_format, "bgra8") && format.format == VK_FORMAT_B8G8R8A8_UNORM)
+			continue;
+
+		fake_surf->formats.push_back(format);
+    }
+
+	const char *displayx_present_mode = getenv("DISPLAYX_PRESENT_MODE");
+	if (!displayx_present_mode)
+		displayx_present_mode = "mailbox";
+
+	for (auto mode : supportedPresentModes) {
+		if (mode == VK_PRESENT_MODE_MAILBOX_KHR && !strcmp(displayx_present_mode, "fifo"))
+			continue;
+
+		if (mode == VK_PRESENT_MODE_FIFO_KHR && !strcmp(displayx_present_mode, "mailbox"))
+			continue;
+
+		fake_surf->presentMode = mode;
+	}
+
+	fake_surf->minImageCount = get_min_image_count_for_present_mode(fake_surf->presentMode);
+
+	xcb_get_geometry_cookie_t geom_cookie = xcb_get_geometry(fake_surf->conn, fake_surf->window);
+	xcb_get_geometry_reply_t *geom_rep = xcb_get_geometry_reply(fake_surf->conn, geom_cookie, nullptr);
+	fake_surf->extent = { .width = geom_rep->width, .height = geom_rep->height };	
+
+	free(geom_rep);
+
 	*pSurface = VK_WRAP_NON_DISPATCHABLE_HANDLE(VkSurfaceKHR, fake_surf);
 
 	Logger::log("info", "Created surface %p", pSurface);
@@ -502,9 +589,9 @@ DisplayX_CreateXlibSurfaceKHR(VkInstance instance,
 
 VK_LAYER_EXPORT VkResult VKAPI_CALL
 DisplayX_GetPhysicalDeviceSurfaceSupportKHR(VkPhysicalDevice physicalDevice,
-    										   uint32_t queueFamilyIndex,
-    										   VkSurfaceKHR surface,
-    										   VkBool32* pSupported)
+    										uint32_t queueFamilyIndex,
+    										VkSurfaceKHR surface,
+    										VkBool32* pSupported)
     										   
 {
 	Logger::log("trace", "Calling vkGetPhysicalDeviceSurfaceSupportKHR");
@@ -515,23 +602,19 @@ DisplayX_GetPhysicalDeviceSurfaceSupportKHR(VkPhysicalDevice physicalDevice,
 
 VK_LAYER_EXPORT VkResult VKAPI_CALL
 DisplayX_GetPhysicalDeviceSurfaceCapabilitiesKHR(VkPhysicalDevice physicalDevice,
-    												VkSurfaceKHR surface,
-    												VkSurfaceCapabilitiesKHR* pSurfaceCapabilities)
+												 VkSurfaceKHR surface,
+    											 VkSurfaceCapabilitiesKHR* pSurfaceCapabilities)
 {
 	Logger::log("trace", "Calling vkGetPhysicalDeviceSurfaceCapabilitiesKHR");
 	
 	VK_UNWRAP_NON_DISPATCHABLE_HANDLE(surface, struct fake_surface, fake_surface)
 	
-	pSurfaceCapabilities->minImageCount = 4;
-	pSurfaceCapabilities->maxImageCount = 64;
-
-	xcb_get_geometry_cookie_t geom_cookie = xcb_get_geometry(fake_surface->conn, fake_surface->window);
-	xcb_get_geometry_reply_t *geom_rep = xcb_get_geometry_reply(fake_surface->conn, geom_cookie, nullptr);
-	VkExtent2D extent = { .width = geom_rep->width, .height = geom_rep->height };
+	pSurfaceCapabilities->minImageCount = fake_surface->minImageCount;
+	pSurfaceCapabilities->maxImageCount = 0;
 	
-	pSurfaceCapabilities->currentExtent = extent;
-	pSurfaceCapabilities->maxImageExtent = extent;
-	pSurfaceCapabilities->minImageExtent = extent;
+	pSurfaceCapabilities->currentExtent = fake_surface->extent;
+	pSurfaceCapabilities->maxImageExtent = fake_surface->extent;
+	pSurfaceCapabilities->minImageExtent = fake_surface->extent;
 	
 	pSurfaceCapabilities->maxImageArrayLayers = 1;
 	pSurfaceCapabilities->supportedTransforms = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
@@ -539,29 +622,24 @@ DisplayX_GetPhysicalDeviceSurfaceCapabilitiesKHR(VkPhysicalDevice physicalDevice
 	pSurfaceCapabilities->supportedCompositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
 	pSurfaceCapabilities->supportedUsageFlags = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
 
-	free(geom_rep);
-
 	return VK_SUCCESS;	
 }
 
 VK_LAYER_EXPORT VkResult VKAPI_CALL
 DisplayX_GetPhysicalDeviceSurfaceCapabilities2KHR(VkPhysicalDevice physicalDevice,
-													 VkPhysicalDeviceSurfaceInfo2KHR *pInfo,
-													 VkSurfaceCapabilities2KHR *pSurfaceCapabilities)
+												  VkPhysicalDeviceSurfaceInfo2KHR *pInfo,
+												  VkSurfaceCapabilities2KHR *pSurfaceCapabilities)
 {
 	Logger::log("trace", "Calling vkGetPhysicalDeviceSurfaceCapabilities2KHR");
 	
 	VK_UNWRAP_NON_DISPATCHABLE_HANDLE(pInfo->surface, struct fake_surface, fake_surface)
 
-	pSurfaceCapabilities->surfaceCapabilities.minImageCount = 4;
-	pSurfaceCapabilities->surfaceCapabilities.maxImageCount = 64;
+	pSurfaceCapabilities->surfaceCapabilities.minImageCount = fake_surface->minImageCount;
+	pSurfaceCapabilities->surfaceCapabilities.maxImageCount = 0;
 	
-	xcb_get_geometry_cookie_t geom_cookie = xcb_get_geometry(fake_surface->conn, fake_surface->window);
-	xcb_get_geometry_reply_t *geom_rep = xcb_get_geometry_reply(fake_surface->conn, geom_cookie, nullptr);
-	VkExtent2D extent = { .width = geom_rep->width, .height = geom_rep->height };
-	pSurfaceCapabilities->surfaceCapabilities.currentExtent = extent;
-	pSurfaceCapabilities->surfaceCapabilities.maxImageExtent = extent;
-	pSurfaceCapabilities->surfaceCapabilities.minImageExtent = extent;
+	pSurfaceCapabilities->surfaceCapabilities.currentExtent = fake_surface->extent;
+	pSurfaceCapabilities->surfaceCapabilities.maxImageExtent = fake_surface->extent;
+	pSurfaceCapabilities->surfaceCapabilities.minImageExtent = fake_surface->extent;
 	
 	pSurfaceCapabilities->surfaceCapabilities.maxImageArrayLayers = 1;
 	pSurfaceCapabilities->surfaceCapabilities.supportedTransforms = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
@@ -574,88 +652,68 @@ DisplayX_GetPhysicalDeviceSurfaceCapabilities2KHR(VkPhysicalDevice physicalDevic
 
 VK_LAYER_EXPORT VkResult VKAPI_CALL 
 DisplayX_GetPhysicalDeviceSurfaceFormatsKHR(VkPhysicalDevice physicalDevice,
-											   VkSurfaceKHR surface,
-    										   uint32_t* pSurfaceFormatCount,
-    										   VkSurfaceFormatKHR* pSurfaceFormats)
+											VkSurfaceKHR surface,
+    										uint32_t* pSurfaceFormatCount,
+    										VkSurfaceFormatKHR* pSurfaceFormats)
 {
 	Logger::log("trace", "Calling vkGetPhysicalDeviceSurfaceFormatsKHR");
+
+	VK_UNWRAP_NON_DISPATCHABLE_HANDLE(surface, struct fake_surface, fake_surface)
 	
 	if (pSurfaceFormats == nullptr) {
-		*pSurfaceFormatCount = 2;
+		*pSurfaceFormatCount = static_cast<uint32_t>(fake_surface->formats.size());
 		return VK_SUCCESS;
 	}
 
-	const char *surfaceFormat = getenv("DISPLAYX_SURFACE_FORMAT");
-	
-	*pSurfaceFormatCount = 2;
-	
-	pSurfaceFormats[0].format = VK_FORMAT_R8G8B8A8_UNORM;
-	pSurfaceFormats[0].colorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
-	pSurfaceFormats[1].format = VK_FORMAT_R8G8B8A8_SRGB;
-	pSurfaceFormats[1].colorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
+	auto count = *pSurfaceFormatCount > fake_surface->formats.size() ? fake_surface->formats.size() : *pSurfaceFormatCount;
 
-	if (surfaceFormat && !strcmp(surfaceFormat, "bgra8")) {
-		pSurfaceFormats[0].format = VK_FORMAT_B8G8R8A8_UNORM;
-		pSurfaceFormats[1].format = VK_FORMAT_B8G8R8A8_SRGB;
-	}
+	for (uint32_t i = 0; i < count; i++)
+		pSurfaceFormats[i] = fake_surface->formats[i];
 	
-	return VK_SUCCESS;
+	return *pSurfaceFormatCount < fake_surface->formats.size() ? VK_INCOMPLETE : VK_SUCCESS;
 }
 
 VK_LAYER_EXPORT VkResult VKAPI_CALL
 DisplayX_GetPhysicalDeviceSurfaceFormats2KHR(VkPhysicalDevice physicalDevice,
-												VkPhysicalDeviceSurfaceInfo2KHR *pInfo,
-												uint32_t* pSurfaceFormatCount,
-												VkSurfaceFormat2KHR* pSurfaceFormats)
+											 VkPhysicalDeviceSurfaceInfo2KHR *pInfo,
+											 uint32_t* pSurfaceFormatCount,
+											 VkSurfaceFormat2KHR* pSurfaceFormats)
 {
 	Logger::log("trace", "Calling vkGetPhysicalDeviceSurfaceFormats2KHR");
+
+	VK_UNWRAP_NON_DISPATCHABLE_HANDLE(pInfo->surface, struct fake_surface, fake_surface)
 	
 	if (pSurfaceFormats == nullptr) {
-		*pSurfaceFormatCount = 2;
+		*pSurfaceFormatCount = static_cast<uint32_t>(fake_surface->formats.size());
 		return VK_SUCCESS;
 	}
 
-	const char *surfaceFormat = getenv("DISPLAYX_SURFACE_FORMAT");
+	auto count = *pSurfaceFormatCount > fake_surface->formats.size() ? fake_surface->formats.size() : *pSurfaceFormatCount;
 
-	*pSurfaceFormatCount = 2;
-
-	pSurfaceFormats[0].surfaceFormat.format = VK_FORMAT_R8G8B8A8_UNORM;
-	pSurfaceFormats[0].surfaceFormat.colorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
-	pSurfaceFormats[1].surfaceFormat.format = VK_FORMAT_R8G8B8A8_SRGB;
-	pSurfaceFormats[1].surfaceFormat.colorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
-
-	if (surfaceFormat && !strcmp(surfaceFormat, "bgra8")) {
-		pSurfaceFormats[0].surfaceFormat.format = VK_FORMAT_B8G8R8A8_UNORM;
-	    pSurfaceFormats[1].surfaceFormat.format = VK_FORMAT_B8G8R8A8_SRGB;
+	for (uint32_t i = 0; i < count; i++) {
+		pSurfaceFormats[i].sType = VK_STRUCTURE_TYPE_SURFACE_FORMAT_2_KHR;
+		pSurfaceFormats[i].surfaceFormat = fake_surface->formats[i];
 	}
 	
-	return VK_SUCCESS;
+	return *pSurfaceFormatCount < fake_surface->formats.size() ? VK_INCOMPLETE : VK_SUCCESS;
 }
 
 VK_LAYER_EXPORT VkResult VKAPI_CALL
 DisplayX_GetPhysicalDeviceSurfacePresentModesKHR(VkPhysicalDevice physicalDevice,
-													VkSurfaceKHR surface,
-													uint32_t* pSurfacePresentModeCount,
-													VkPresentModeKHR* pPresentModes)
+												 VkSurfaceKHR surface,
+												 uint32_t* pSurfacePresentModeCount,
+												 VkPresentModeKHR* pPresentModes)
 {
 	Logger::log("trace", "Calling vkGetPhysicalDeviceSurfacePresentModesKHR");
 
-	const char *present_mode = getenv("DISPLAYX_PRESENT_MODE");
-	if (!present_mode) 
-		present_mode = "mailbox";
+	VK_UNWRAP_NON_DISPATCHABLE_HANDLE(surface, struct fake_surface, fake_surface)
 	
 	if (pPresentModes == nullptr) {
 		*pSurfacePresentModeCount = 1;
 		return VK_SUCCESS;
 	}
 
-	if (*pSurfacePresentModeCount < 1)
-		return VK_INCOMPLETE;
-
-	if (!strcmp(present_mode, "mailbox"))
-		pPresentModes[0] = VK_PRESENT_MODE_MAILBOX_KHR;
-	else
-		pPresentModes[0] = VK_PRESENT_MODE_FIFO_KHR;
+	pPresentModes[0] = fake_surface->presentMode;
 	
 	return VK_SUCCESS;
 }
@@ -668,22 +726,14 @@ DisplayX_GetPhysicalDeviceSurfacePresentModes2EXT(VkPhysicalDevice physicalDevic
 {
 	Logger::log("trace", "Calling vkGetPhysicalDeviceSurfacePresentModes2EXT");
 
-   	const char *present_mode = getenv("DISPLAYX_PRESENT_MODE");
-    if (!present_mode) 
-    	present_mode = "mailbox";
+   	VK_UNWRAP_NON_DISPATCHABLE_HANDLE(pSurfaceInfo->surface, struct fake_surface, fake_surface)
 
     if (pPresentModes == nullptr) {
     	*pPresentModeCount = 1;
         return VK_SUCCESS;
  	}
 
- 	if (*pPresentModeCount < 1)
- 		return VK_INCOMPLETE;
-
- 	if (!strcmp(present_mode, "mailbox"))
-        pPresentModes[0] = VK_PRESENT_MODE_MAILBOX_KHR;
-  	else
-        pPresentModes[0] = VK_PRESENT_MODE_FIFO_KHR;
+ 	pPresentModes[0] = fake_surface->presentMode;
 	
 	return VK_SUCCESS;
 }
