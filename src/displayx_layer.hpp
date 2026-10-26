@@ -106,6 +106,7 @@ struct fake_swapchain {
 	uint32_t height;
 	uint32_t presentMode;
 	uint32_t format;
+	uint32_t colorSpace;
 	std::vector<std::shared_ptr<struct fake_swapchain_image>> images;
 	uint32_t currentImage;
 	uint8_t id;

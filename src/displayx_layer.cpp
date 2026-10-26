@@ -740,8 +740,8 @@ DisplayX_GetPhysicalDeviceSurfacePresentModes2EXT(VkPhysicalDevice physicalDevic
 
 VK_LAYER_EXPORT void VKAPI_CALL
 DisplayX_DestroySurfaceKHR(VkInstance instance,
-							  VkSurfaceKHR surface,
-						   	  const VkAllocationCallbacks *pAllocator)
+						   VkSurfaceKHR surface,
+						   const VkAllocationCallbacks *pAllocator)
 {
 	Logger::log("trace", "Calling vkDestroySurfaceKHR");
 	
@@ -786,9 +786,9 @@ static int to_ahardwarebuffer_format(uint32_t format) {
 
 VK_LAYER_EXPORT VkResult VKAPI_CALL
 DisplayX_CreateSwapchainKHR(VkDevice device,
-							   const VkSwapchainCreateInfoKHR *pCreateInfo,
-							   const VkAllocationCallbacks *pAllocator,
-							   VkSwapchainKHR *pSwapchain)
+							const VkSwapchainCreateInfoKHR *pCreateInfo,
+							const VkAllocationCallbacks *pAllocator,
+							VkSwapchainKHR *pSwapchain)
 {
 	Logger::log("trace", "Calling vkCreateSwapchainKHR");
 
@@ -798,6 +798,7 @@ DisplayX_CreateSwapchainKHR(VkDevice device,
 	struct fake_swapchain *swapchain = new struct fake_swapchain;
 	swapchain->imageCount = pCreateInfo->minImageCount;
 	swapchain->format = pCreateInfo->imageFormat;
+	swapchain->colorSpace = pCreateInfo->imageColorSpace;
 	swapchain->width = pCreateInfo->imageExtent.width;
 	swapchain->height = pCreateInfo->imageExtent.height;
 	swapchain->presentMode = pCreateInfo->presentMode;
@@ -818,6 +819,7 @@ DisplayX_CreateSwapchainKHR(VkDevice device,
 	write(displayx_server_fd, &swapchain->surface->window, 4);
 	write(displayx_server_fd, &swapchain->presentMode, 4);
 	write(displayx_server_fd, &swapchain->format, 4);
+	write(displayx_server_fd, &swapchain->colorSpace, 4);
 	write(displayx_server_fd, &swapchain->width, 4);
 	write(displayx_server_fd, &swapchain->height, 4);
 	
