@@ -486,7 +486,7 @@ DisplayX_CreateXcbSurfaceKHR(VkInstance instance,
 		if (displayx_surface_format && !strcmp(displayx_surface_format, "rgba8") && format.format == VK_FORMAT_B8G8R8A8_UNORM) 
 			continue;
 			
-		if (displayx_surface_format && !strcmp(displayx_surface_format, "bgra8") && format.format == VK_FORMAT_B8G8R8A8_UNORM)
+		if (displayx_surface_format && !strcmp(displayx_surface_format, "bgra8") && format.format == VK_FORMAT_R8G8R8A8_UNORM)
 			continue;
 
 		fake_surf->formats.push_back(format);
@@ -507,12 +507,6 @@ DisplayX_CreateXcbSurfaceKHR(VkInstance instance,
 	}
 
 	fake_surf->minImageCount = get_min_image_count_for_present_mode(fake_surf->presentMode);
-
-	xcb_get_geometry_cookie_t geom_cookie = xcb_get_geometry(fake_surf->conn, fake_surf->window);
-	xcb_get_geometry_reply_t *geom_rep = xcb_get_geometry_reply(fake_surf->conn, geom_cookie, nullptr);
-	fake_surf->extent = { .width = geom_rep->width, .height = geom_rep->height };
-
-	free(geom_rep);
 
 	*pSurface = VK_WRAP_NON_DISPATCHABLE_HANDLE(VkSurfaceKHR, fake_surf);
 
@@ -550,7 +544,7 @@ DisplayX_CreateXlibSurfaceKHR(VkInstance instance,
 		if (displayx_surface_format && !strcmp(displayx_surface_format, "rgba8") && format.format == VK_FORMAT_B8G8R8A8_UNORM)
 			continue;
 
-		if (displayx_surface_format && !strcmp(displayx_surface_format, "bgra8") && format.format == VK_FORMAT_B8G8R8A8_UNORM)
+		if (displayx_surface_format && !strcmp(displayx_surface_format, "bgra8") && format.format == VK_FORMAT_R8G8R8A8_UNORM)
 			continue;
 
 		fake_surf->formats.push_back(format);
@@ -571,12 +565,6 @@ DisplayX_CreateXlibSurfaceKHR(VkInstance instance,
 	}
 
 	fake_surf->minImageCount = get_min_image_count_for_present_mode(fake_surf->presentMode);
-
-	xcb_get_geometry_cookie_t geom_cookie = xcb_get_geometry(fake_surf->conn, fake_surf->window);
-	xcb_get_geometry_reply_t *geom_rep = xcb_get_geometry_reply(fake_surf->conn, geom_cookie, nullptr);
-	fake_surf->extent = { .width = geom_rep->width, .height = geom_rep->height };	
-
-	free(geom_rep);
 
 	*pSurface = VK_WRAP_NON_DISPATCHABLE_HANDLE(VkSurfaceKHR, fake_surf);
 
@@ -611,7 +599,13 @@ DisplayX_GetPhysicalDeviceSurfaceCapabilitiesKHR(VkPhysicalDevice physicalDevice
 	
 	pSurfaceCapabilities->minImageCount = fake_surface->minImageCount;
 	pSurfaceCapabilities->maxImageCount = 0;
+
+	xcb_get_geometry_cookie_t geom_cookie = xcb_get_geometry(fake_surface->conn, fake_surface->window);
+	xcb_get_geometry_reply_t *geom_rep = xcb_get_geometry_reply(fake_surface->conn, geom_cookie, nullptr);
+	if (!geom_rep)
+		return VK_ERROR_INITIALIZATION_FAILED;
 	
+	fake_surface->extent = { .width = geom_rep->width, .height = geom_rep->height };
 	pSurfaceCapabilities->currentExtent = fake_surface->extent;
 	pSurfaceCapabilities->maxImageExtent = fake_surface->extent;
 	pSurfaceCapabilities->minImageExtent = fake_surface->extent;
@@ -621,6 +615,8 @@ DisplayX_GetPhysicalDeviceSurfaceCapabilitiesKHR(VkPhysicalDevice physicalDevice
 	pSurfaceCapabilities->currentTransform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
 	pSurfaceCapabilities->supportedCompositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
 	pSurfaceCapabilities->supportedUsageFlags = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+
+	free(geom_rep);
 
 	return VK_SUCCESS;	
 }
@@ -636,7 +632,13 @@ DisplayX_GetPhysicalDeviceSurfaceCapabilities2KHR(VkPhysicalDevice physicalDevic
 
 	pSurfaceCapabilities->surfaceCapabilities.minImageCount = fake_surface->minImageCount;
 	pSurfaceCapabilities->surfaceCapabilities.maxImageCount = 0;
-	
+
+	xcb_get_geometry_cookie_t geom_cookie = xcb_get_geometry(fake_surface->conn, fake_surface->window);
+	xcb_get_geometry_reply_t *geom_rep = xcb_get_geometry_reply(fake_surface->conn, geom_cookie, nullptr);
+      if (!geom_rep)
+          return VK_ERROR_INITIALIZATION_FAILED;
+
+    fake_surface->extent = { .width = geom_rep->width, .height = geom_rep->height };
 	pSurfaceCapabilities->surfaceCapabilities.currentExtent = fake_surface->extent;
 	pSurfaceCapabilities->surfaceCapabilities.maxImageExtent = fake_surface->extent;
 	pSurfaceCapabilities->surfaceCapabilities.minImageExtent = fake_surface->extent;
@@ -646,6 +648,8 @@ DisplayX_GetPhysicalDeviceSurfaceCapabilities2KHR(VkPhysicalDevice physicalDevic
 	pSurfaceCapabilities->surfaceCapabilities.currentTransform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
 	pSurfaceCapabilities->surfaceCapabilities.supportedCompositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
 	pSurfaceCapabilities->surfaceCapabilities.supportedUsageFlags = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT; 
+
+	free(geom_rep);
 
 	return VK_SUCCESS;
 }
@@ -669,6 +673,8 @@ DisplayX_GetPhysicalDeviceSurfaceFormatsKHR(VkPhysicalDevice physicalDevice,
 
 	for (uint32_t i = 0; i < count; i++)
 		pSurfaceFormats[i] = fake_surface->formats[i];
+
+	*pSurfaceFormatCount = count;
 	
 	return *pSurfaceFormatCount < fake_surface->formats.size() ? VK_INCOMPLETE : VK_SUCCESS;
 }
@@ -694,6 +700,8 @@ DisplayX_GetPhysicalDeviceSurfaceFormats2KHR(VkPhysicalDevice physicalDevice,
 		pSurfaceFormats[i].sType = VK_STRUCTURE_TYPE_SURFACE_FORMAT_2_KHR;
 		pSurfaceFormats[i].surfaceFormat = fake_surface->formats[i];
 	}
+
+	*pSurfaceFormatCount = count;
 	
 	return *pSurfaceFormatCount < fake_surface->formats.size() ? VK_INCOMPLETE : VK_SUCCESS;
 }
