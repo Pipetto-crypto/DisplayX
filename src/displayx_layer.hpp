@@ -114,3 +114,10 @@ struct fake_swapchain {
 	std::mutex mtx;
 	std::condition_variable cv;
 };
+
+namespace DisplayXCodes {
+	static constexpr int CREATE_SWAPCHAIN = 1;
+	static constexpr int DESTROY_SWAPCHAIN = 2;
+	static constexpr int PRESENT = 3;
+	static constexpr int PRESENT_COMPLETE = 4;
+}

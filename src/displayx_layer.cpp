@@ -2,34 +2,55 @@
 
 std::atomic_bool stopped = false;
 
-static int readFD(int& socket) {
-    std::vector<char> msg_contents(1);
-    struct iovec iov{};
-    iov.iov_base = msg_contents.data();
-    iov.iov_len = msg_contents.size();
-            
-    std::vector<char> control_buf(CMSG_SPACE(sizeof(int)));
-    struct msghdr msg{};
-    msg.msg_iov = &iov;
-    msg.msg_iovlen = 1;
-    msg.msg_control = control_buf.data();
-    msg.msg_controllen = control_buf.size();
-            
-    recvmsg(socket, &msg, MSG_WAITALL);
-            
-    struct cmsghdr* cmsg = CMSG_FIRSTHDR(&msg);
-    int fd = *reinterpret_cast<int*>(CMSG_DATA(cmsg));
-            
-    return fd;
+static int writeRequest(int fd, const void *data, size_t len) {
+	const char *buf = (const char *)data;
+
+	ssize_t n = send(fd, buf, len, 0);
+	if (n < -1 || static_cast<size_t>(n) < len)
+		return -1;
+
+	return 0;	
+}
+
+static int writeAncillaryRequest(int fd, void *data, size_t len, int ancillaryFd) {
+	char *buf = static_cast<char *>(data);
+	bool sendFd = ancillaryFd > -1;
+	
+	std::vector<char> control_buffer(sendFd ? CMSG_SPACE(sizeof(int)) : 0);
+
+	struct iovec iov{};
+	iov.iov_base = buf;
+	iov.iov_len = len;
+
+ 	struct msghdr msg{};
+	msg.msg_iov = &iov;
+	msg.msg_iovlen = 1;
+
+	if (sendFd) {
+		msg.msg_control = control_buffer.data();
+		msg.msg_controllen = control_buffer.size();
+
+		struct cmsghdr* cmsg = CMSG_FIRSTHDR(&msg);
+		cmsg->cmsg_level = SOL_SOCKET;
+		cmsg->cmsg_type = SCM_RIGHTS;
+		cmsg->cmsg_len = CMSG_LEN(sizeof(int));
+		*reinterpret_cast<int*>(CMSG_DATA(cmsg)) = ancillaryFd;
+	}
+	
+	ssize_t n = sendmsg(fd, &msg, 0);
+    if (n < 0 || static_cast<size_t>(n) < iov.iov_len) {
+    	return -1;
+    }
+
+	return 0;	
 }
 
 static void networkThreadLoop() {
-	static constexpr int PRESENTATION_COMPLETE = 4;
 	static constexpr int MAX_EVENTS = 1024;
 
 	int n, res;
 
-	displayx_server_fd = socket(AF_UNIX, SOCK_STREAM, 0);
+	displayx_server_fd = socket(AF_UNIX, SOCK_SEQPACKET, 0);
 
 	struct sockaddr_un addr{};
 	addr.sun_family = AF_UNIX;
@@ -71,47 +92,60 @@ static void networkThreadLoop() {
 	    	}
 	     
 	    	if (events[i].events & EPOLLIN) {
-	    		int request_code;
-	        	int size = read(events[i].data.fd, &request_code, 4);
-	        	if (size == 0) {
-	        		epoll_ctl(epoll_fd, EPOLL_CTL_DEL, events[i].data.fd, nullptr);
-	        		close(events[i].data.fd);
-	        		continue;
-	        	}
+	    		uint32_t requestCode;
+	    		char buf[32];
+	    		
+	        	ssize_t size = recv(events[i].data.fd, &requestCode, 4, MSG_PEEK | MSG_TRUNC);
+
 	        	if (size < 0) {
-	        		if (errno == EAGAIN || errno == EINTR) continue;
+	        		if (errno == EAGAIN || errno == EINTR)
+	        	    	continue;
+	        	
+	        	    epoll_ctl(epoll_fd, EPOLL_CTL_DEL, events[i].data.fd, nullptr);
+	        	    close(events[i].data.fd);
+	        	    continue;
+	        	}
+	        	                
+	        	if (size == 0 || static_cast<size_t>(size) < 4) {
 	        		epoll_ctl(epoll_fd, EPOLL_CTL_DEL, events[i].data.fd, nullptr);
 	        		close(events[i].data.fd);
 	        		continue;
 	        	}
-	                 
-	        	switch (request_code) {
-	        		case PRESENTATION_COMPLETE:
+
+				ssize_t nr;
+	        	switch (requestCode) {
+	        		case DisplayXCodes::PRESENT_COMPLETE:
 	            	{
+	            		nr = recv(events[i].data.fd, buf, 32, 0);
+	            		if (nr < 0 || static_cast<size_t>(size) < 17)
+	            			continue;
+
 	            		uint8_t id;
-	                	uint64_t presentId;
-	                	uint32_t imageIndex;
-	                         
-	                	read(events[i].data.fd, &id, 1);
-	                	read(events[i].data.fd, &presentId, 8);
-	                	read(events[i].data.fd, &imageIndex, 4);
+	            		uint32_t index;
+	            		uint64_t presentId;
+
+	            		memcpy(&id, buf + 4, 1);
+	            		memcpy(&index, buf + 5, 4);
+	            		memcpy(&presentId, buf + 9, 8);
 
 	                	auto lock = std::unique_lock<std::mutex>(global_lock);
 	                		
-	                	auto swapchain = swapchains[id];
-	                	if (!swapchain)
+	                	auto it = swapchains.find(id);
+	                	if (it == swapchains.end())
 	                		continue;
+
+	                	auto swapchain = it->second;
 
 	                	lock.unlock();
 
 	                	{
 	                		auto lock = std::unique_lock<std::mutex>(swapchain->mtx);
 
-	                		if (presentId > -1)
+	                		if (presentId != UINT64_MAX)
 	                			swapchain->presentId = presentId;
 	                			
 	                		if (swapchain->presentMode == VK_PRESENT_MODE_FIFO_KHR)
-	                			swapchain->images[imageIndex]->available = true;
+	                			swapchain->images[index]->available = true;
 	                
 	                		swapchain->cv.notify_all();
 	                	}	
@@ -367,7 +401,6 @@ DisplayX_GetDeviceQueue(VkDevice device,
 	
 	auto f = std::make_unique<struct fence>();
 	f->handle = fence;
-	f->sync_fd = -1;
 	queue->fence = std::move(f);
 	      
 	{
@@ -410,7 +443,6 @@ DisplayX_GetDeviceQueue2(VkDevice device,
     
     auto f = std::make_unique<struct fence>();
     f->handle = fence;
-    f->sync_fd = -1;
     queue->fence = std::move(f);
     
     {
@@ -472,21 +504,12 @@ DisplayX_CreateXcbSurfaceKHR(VkInstance instance,
 	fake_surf->window = pCreateInfo->window;         
 	fake_surf->instance = instance;
 
-	int request_code = 0;
-	int bytes_sent;
-	
-	bytes_sent = write(displayx_server_fd, &request_code, 4);
-	if (bytes_sent < 4) {
-		Logger::log("error", "Failed to contact server, result %d", errno);
-		return VK_ERROR_INITIALIZATION_FAILED;
-	}
-
 	const char *displayx_surface_format = getenv("DISPLAYX_SURFACE_FORMAT");
 	for (auto format : supportedFormats) {
 		if (displayx_surface_format && !strcmp(displayx_surface_format, "rgba8") && format.format == VK_FORMAT_B8G8R8A8_UNORM) 
 			continue;
 			
-		if (displayx_surface_format && !strcmp(displayx_surface_format, "bgra8") && format.format == VK_FORMAT_R8G8R8A8_UNORM)
+		if (displayx_surface_format && !strcmp(displayx_surface_format, "bgra8") && format.format == VK_FORMAT_R8G8B8A8_UNORM)
 			continue;
 
 		fake_surf->formats.push_back(format);
@@ -530,21 +553,12 @@ DisplayX_CreateXlibSurfaceKHR(VkInstance instance,
 	fake_surf->window = pCreateInfo->window;
 	fake_surf->instance = instance;
 
- 	int request_code = 0;
-    int bytes_sent;
-
-    bytes_sent = write(displayx_server_fd, &request_code, 4);
-    if (bytes_sent < 4) {
-    	Logger::log("error", "Failed to contact server, result %d", errno);
-    	return VK_ERROR_INITIALIZATION_FAILED;
-    }
-
 	const char *displayx_surface_format = getenv("DISPLAYX_SURFACE_FORMAT");
 	for (auto format : supportedFormats) {
 		if (displayx_surface_format && !strcmp(displayx_surface_format, "rgba8") && format.format == VK_FORMAT_B8G8R8A8_UNORM)
 			continue;
 
-		if (displayx_surface_format && !strcmp(displayx_surface_format, "bgra8") && format.format == VK_FORMAT_R8G8R8A8_UNORM)
+		if (displayx_surface_format && !strcmp(displayx_surface_format, "bgra8") && format.format == VK_FORMAT_R8G8B8A8_UNORM)
 			continue;
 
 		fake_surf->formats.push_back(format);
@@ -819,17 +833,21 @@ DisplayX_CreateSwapchainKHR(VkDevice device,
 	swapchain->presentId = 0;
 
 	swapchain->images.resize(swapchain->imageCount);
+
+	uint32_t requestCode = DisplayXCodes::CREATE_SWAPCHAIN;
+	char buf[32];
 	
-	int request_code = 1;
-	write(displayx_server_fd, &request_code, 4);
-	write(displayx_server_fd, &swapchain->id, 1);
-	write(displayx_server_fd, &swapchain->imageCount, 4);
-	write(displayx_server_fd, &swapchain->surface->window, 4);
-	write(displayx_server_fd, &swapchain->presentMode, 4);
-	write(displayx_server_fd, &swapchain->format, 4);
-	write(displayx_server_fd, &swapchain->colorSpace, 4);
-	write(displayx_server_fd, &swapchain->width, 4);
-	write(displayx_server_fd, &swapchain->height, 4);
+	memcpy(buf, &requestCode, 4);
+	memcpy(buf + 4, &swapchain->id, 1);
+	memcpy(buf + 5, &swapchain->imageCount, 4);
+	memcpy(buf + 9, &fake_surface->window, 4);
+	memcpy(buf + 13, &swapchain->presentMode, 4);
+	memcpy(buf + 17, &swapchain->format, 4);
+	memcpy(buf + 21, &swapchain->colorSpace, 4);
+
+	int res = writeRequest(displayx_server_fd, buf, 25);
+	if (res < 0)
+    	return VK_ERROR_INITIALIZATION_FAILED;
 	
 	for (uint32_t index = 0; index < swapchain->imageCount; index++) {
 		VkResult result;
@@ -1118,38 +1136,18 @@ DisplayX_DestroySwapchainKHR(VkDevice device,
 
 	fake_swapchain->images.clear();
 
-	int request_code = 3;
-	write(displayx_server_fd, &request_code, 4);
-	write(displayx_server_fd, &fake_swapchain->id, 1);
+	uint32_t requestCode = DisplayXCodes::DESTROY_SWAPCHAIN;
+	char buf[32];
+
+	memcpy(buf, &requestCode, 4);
+	memcpy(buf + 4, &fake_swapchain->id, 1);
+	writeRequest(displayx_server_fd, buf, 5);
 
 	swapchains.erase(fake_swapchain->id);
-
+	
 	id.destroy(fake_swapchain->id);
 
 	delete fake_swapchain;
-}
-
-void sendFD(int& socket, int fd) {
-	std::vector<char> control_buffer(CMSG_SPACE(sizeof(int)));
-	
-	char dummy = 0;
-	struct iovec iov{};
-	iov.iov_len = 1;
-	iov.iov_base = &dummy;
-	
-	struct msghdr msg{};
-	msg.msg_iov = &iov;
-	msg.msg_iovlen = 1;
-	msg.msg_control = control_buffer.data();
-	msg.msg_controllen = control_buffer.size();
-
-	struct cmsghdr* cmsg = CMSG_FIRSTHDR(&msg);
-	cmsg->cmsg_level = SOL_SOCKET;
-	cmsg->cmsg_type = SCM_RIGHTS;
-	cmsg->cmsg_len = CMSG_LEN(sizeof(int));
-	*reinterpret_cast<int*>(CMSG_DATA(cmsg)) = fd;
-
-	sendmsg(socket, &msg, 0);
 }
 
 VK_LAYER_EXPORT VkResult VKAPI_CALL
@@ -1158,6 +1156,7 @@ DisplayX_QueuePresentKHR(VkQueue queue,
 {
 	Logger::log("trace", "Calling vkQueuePresentKHR");
 	const VkPresentIdKHR *presentIdInfo = nullptr;
+	int sync_fence;
 
 	auto q = queues[queue];
 
@@ -1190,30 +1189,33 @@ DisplayX_QueuePresentKHR(VkQueue queue,
 	submitInfo.waitSemaphoreCount = pPresentInfo->waitSemaphoreCount;
 	submitInfo.pWaitSemaphores = pPresentInfo->pWaitSemaphores;
 	q->device->table.QueueSubmit(q->handle, 1, &submitInfo, q->fence->handle);
-	q->device->table.GetFenceFdKHR(q->device->handle, &getFence, &q->fence->sync_fd);
+	q->device->table.GetFenceFdKHR(q->device->handle, &getFence, &sync_fence);
 
 	for (uint32_t i = 0; i < pPresentInfo->swapchainCount; i++) {
 		VK_UNWRAP_NON_DISPATCHABLE_HANDLE(pPresentInfo->pSwapchains[i], struct fake_swapchain, fake_swapchain);
+
+		uint64_t present_id = UINT64_MAX;
+		uint32_t index = pPresentInfo->pImageIndices[i];
 		
-		int request_code = 2;
-		int index = pPresentInfo->pImageIndices[i];
-		int fence = q->fence->sync_fd;
-		
-		uint64_t present_id = -1;
-		if (presentIdInfo) {
+		if (presentIdInfo)
 			present_id = presentIdInfo->pPresentIds[i];
-		}
-		
-		write(displayx_server_fd, &request_code, 4);
-		write(displayx_server_fd, &fake_swapchain->id, 1);
-		write(displayx_server_fd, &index, 4);
-		sendFD(displayx_server_fd, fence);
-		write(displayx_server_fd, &present_id, 8);
+
+		uint32_t requestCode = DisplayXCodes::PRESENT;
+		char buf[32];
+
+		memcpy(buf, &requestCode, 4);
+		memcpy(buf + 4, &fake_swapchain->id, 1);
+		memcpy(buf + 5, &index, 4);
+		memcpy(buf + 9, &present_id, 8);
+
+		int res = writeAncillaryRequest(displayx_server_fd, buf, 17, sync_fence);
+		if (res < 0)
+			return VK_ERROR_SURFACE_LOST_KHR;
 
 		fake_swapchain->images[index]->available = false;
 	}
 
-	close(q->fence->sync_fd);
+	close(sync_fence);
 	
 	return VK_SUCCESS;
 }
@@ -1227,7 +1229,7 @@ DisplayX_WaitForPresentKHR(VkDevice device,
 	Logger::log("trace", "Calling vkWaitForPresentKHR");
 	VK_UNWRAP_NON_DISPATCHABLE_HANDLE(swapchain, struct fake_swapchain, fake_swapchain)
 
-	if (fake_swapchain->presentId >= presentId || fake_swapchain->presentId == 0)
+	if (fake_swapchain->presentId >= presentId || fake_swapchain->presentId == 0 || fake_swapchain->presentId == UINT64_MAX)
     	return VK_SUCCESS;
     	
 	auto lock = std::unique_lock<std::mutex>(fake_swapchain->mtx);
