@@ -1049,18 +1049,7 @@ DisplayX_AcquireNextImageKHR(VkDevice device,
 	Logger::log("trace", "Calling vkAcquireNextImageKHR");
 	
 	VK_UNWRAP_NON_DISPATCHABLE_HANDLE(swapchain, struct fake_swapchain, fake_swapchain)
-
-	if (fence != VK_NULL_HANDLE || semaphore != VK_NULL_HANDLE) {
-		scoped_lock l(global_lock);
-		auto dev = deviceDispatch[GetKey(device)];                                                     
-		auto q = dev->queue;
-		VkSubmitInfo submitInfo{};
-		submitInfo.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
-		submitInfo.signalSemaphoreCount = (semaphore != VK_NULL_HANDLE) ? 1 : 0;
-		submitInfo.pSignalSemaphores = (semaphore != VK_NULL_HANDLE) ? &semaphore : VK_NULL_HANDLE;
-		dev->table.QueueSubmit(q->handle, 1, &submitInfo, fence);
-	}
-
+	
 	{
 		auto lock = std::unique_lock<std::mutex>(fake_swapchain->mtx);
 
@@ -1084,6 +1073,18 @@ DisplayX_AcquireNextImageKHR(VkDevice device,
 		*pImageIndex = fake_swapchain->currentImage;
 		fake_swapchain->currentImage = (fake_swapchain->currentImage + 1) % fake_swapchain->imageCount;
 	}
+
+    if (fence != VK_NULL_HANDLE || semaphore != VK_NULL_HANDLE) {
+        scoped_lock l(global_lock);
+        auto dev = deviceDispatch[GetKey(device)];
+        auto q = dev->queue;
+        VkSubmitInfo submitInfo{};
+        submitInfo.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+        submitInfo.signalSemaphoreCount = (semaphore != VK_NULL_HANDLE) ? 1 : 0;
+        submitInfo.pSignalSemaphores = (semaphore != VK_NULL_HANDLE) ? &semaphore : VK_NULL_HANDLE;
+        dev->table.QueueSubmit(q->handle, 1, &submitInfo, fence);
+    }
+
 	
 	return VK_SUCCESS;
 }
@@ -1096,17 +1097,6 @@ DisplayX_AcquireNextImage2KHR(VkDevice device,
 	Logger::log("trace", "Calling vkAcquireNextImage2KHR");
 	
 	VK_UNWRAP_NON_DISPATCHABLE_HANDLE(pAcquireInfo->swapchain, struct fake_swapchain, fake_swapchain)
-
-	if (pAcquireInfo->fence != VK_NULL_HANDLE || pAcquireInfo->semaphore != VK_NULL_HANDLE) {
-		scoped_lock l(global_lock);
-		auto dev = deviceDispatch[GetKey(device)];
-		auto q = dev->queue;
-		VkSubmitInfo submitInfo{};
-		submitInfo.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
-		submitInfo.signalSemaphoreCount = (pAcquireInfo->semaphore != VK_NULL_HANDLE) ? 1 : 0;
-		submitInfo.pSignalSemaphores = (pAcquireInfo->semaphore != VK_NULL_HANDLE) ? &pAcquireInfo->semaphore : VK_NULL_HANDLE;
-		dev->table.QueueSubmit(q->handle, 1, &submitInfo, pAcquireInfo->fence);
-	}
 
 	{
   		auto lock = std::unique_lock<std::mutex>(fake_swapchain->mtx);
@@ -1133,6 +1123,17 @@ DisplayX_AcquireNextImage2KHR(VkDevice device,
     	*pImageIndex = fake_swapchain->currentImage;
     	fake_swapchain->currentImage = (fake_swapchain->currentImage + 1) % fake_swapchain->imageCount;
 	}
+
+	if (pAcquireInfo->fence != VK_NULL_HANDLE || pAcquireInfo->semaphore != VK_NULL_HANDLE) {
+    	scoped_lock l(global_lock);
+    	auto dev = deviceDispatch[GetKey(device)];
+    	auto q = dev->queue;
+    	VkSubmitInfo submitInfo{};
+    	submitInfo.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    	submitInfo.signalSemaphoreCount = (pAcquireInfo->semaphore != VK_NULL_HANDLE) ? 1 : 0;
+    	submitInfo.pSignalSemaphores = (pAcquireInfo->semaphore != VK_NULL_HANDLE) ? &pAcquireInfo->semaphore : VK_NULL_HANDLE;
+    	dev->table.QueueSubmit(q->handle, 1, &submitInfo, pAcquireInfo->fence);
+    }
 	
 	return VK_SUCCESS;
 }
