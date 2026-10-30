@@ -6,7 +6,7 @@ static int writeRequest(int fd, const void *data, size_t len) {
 	const char *buf = (const char *)data;
 
 	ssize_t n = send(fd, buf, len, 0);
-	if (n < -1 || static_cast<size_t>(n) < len)
+	if (n < 0 || static_cast<size_t>(n) < len)
 		return -1;
 
 	return 0;	
@@ -94,8 +94,22 @@ static void networkThreadLoop() {
 	    	if (events[i].events & EPOLLIN) {
 	    		uint32_t requestCode;
 	    		char buf[32];
-	    		
-	        	ssize_t size = recv(events[i].data.fd, &requestCode, 4, MSG_PEEK | MSG_TRUNC);
+
+	    		struct iovec iov{};
+	    		iov.iov_base = buf;
+	    		iov.iov_len = 32;
+	    		            
+	    		std::vector<char> control_buf(CMSG_SPACE(sizeof(int)));
+	    		                    
+	    		struct msghdr msg{};
+	    		msg.msg_iov = &iov;
+	    		msg.msg_iovlen = 1;
+	    		msg.msg_control = control_buf.data();
+	    		msg.msg_controllen = control_buf.size();
+	    		            
+	    		ssize_t size = recvmsg(events[i].data.fd, &msg, 0);
+	    		                    
+	    		struct cmsghdr* cmsg = CMSG_FIRSTHDR(&msg);                     
 
 	        	if (size < 0) {
 	        		if (errno == EAGAIN || errno == EINTR)
@@ -106,18 +120,23 @@ static void networkThreadLoop() {
 	        	    continue;
 	        	}
 	        	                
-	        	if (size == 0 || static_cast<size_t>(size) < 4) {
+	        	if (size == 0 || static_cast<size_t>(size) < 4 || (msg.msg_flags & (MSG_CTRUNC | MSG_TRUNC))) {
+	        		if (cmsg != nullptr) {
+	        			int fd = *reinterpret_cast<int*>(CMSG_DATA(cmsg));
+	        		    close(fd);
+	        		}
+	        		
 	        		epoll_ctl(epoll_fd, EPOLL_CTL_DEL, events[i].data.fd, nullptr);
 	        		close(events[i].data.fd);
 	        		continue;
 	        	}
 
-				ssize_t nr;
+				memcpy(&requestCode, buf, 4);
+				
 	        	switch (requestCode) {
 	        		case DisplayXCodes::PRESENT_COMPLETE:
 	            	{
-	            		nr = recv(events[i].data.fd, buf, 32, 0);
-	            		if (nr < 0 || static_cast<size_t>(size) < 17)
+	            		if (static_cast<size_t>(size) < 17)
 	            			continue;
 
 	            		uint8_t id;
@@ -1156,7 +1175,7 @@ DisplayX_QueuePresentKHR(VkQueue queue,
 {
 	Logger::log("trace", "Calling vkQueuePresentKHR");
 	const VkPresentIdKHR *presentIdInfo = nullptr;
-	int sync_fence;
+	int sync_fence = -1;
 
 	auto q = queues[queue];
 
