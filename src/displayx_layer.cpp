@@ -640,10 +640,10 @@ DisplayX_GetPhysicalDeviceSurfaceCapabilitiesKHR(VkPhysicalDevice physicalDevice
 	if (!geom_rep)
 		return VK_ERROR_INITIALIZATION_FAILED;
 	
-	fake_surface->extent = { .width = geom_rep->width, .height = geom_rep->height };
-	pSurfaceCapabilities->currentExtent = fake_surface->extent;
-	pSurfaceCapabilities->maxImageExtent = fake_surface->extent;
-	pSurfaceCapabilities->minImageExtent = fake_surface->extent;
+	VkExtent2D extent = { .width = geom_rep->width, .height = geom_rep->height };
+	pSurfaceCapabilities->currentExtent = extent;
+	pSurfaceCapabilities->maxImageExtent = extent;
+	pSurfaceCapabilities->minImageExtent = extent;
 	
 	pSurfaceCapabilities->maxImageArrayLayers = 1;
 	pSurfaceCapabilities->supportedTransforms = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
@@ -673,10 +673,10 @@ DisplayX_GetPhysicalDeviceSurfaceCapabilities2KHR(VkPhysicalDevice physicalDevic
       if (!geom_rep)
           return VK_ERROR_INITIALIZATION_FAILED;
 
-    fake_surface->extent = { .width = geom_rep->width, .height = geom_rep->height };
-	pSurfaceCapabilities->surfaceCapabilities.currentExtent = fake_surface->extent;
-	pSurfaceCapabilities->surfaceCapabilities.maxImageExtent = fake_surface->extent;
-	pSurfaceCapabilities->surfaceCapabilities.minImageExtent = fake_surface->extent;
+    VkExtent2D extent = { .width = geom_rep->width, .height = geom_rep->height };
+	pSurfaceCapabilities->surfaceCapabilities.currentExtent = extent;
+	pSurfaceCapabilities->surfaceCapabilities.maxImageExtent = extent;
+	pSurfaceCapabilities->surfaceCapabilities.minImageExtent = extent;
 	
 	pSurfaceCapabilities->surfaceCapabilities.maxImageArrayLayers = 1;
 	pSurfaceCapabilities->surfaceCapabilities.supportedTransforms = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
@@ -756,6 +756,8 @@ DisplayX_GetPhysicalDeviceSurfacePresentModesKHR(VkPhysicalDevice physicalDevice
 		return VK_SUCCESS;
 	}
 
+	*pSurfacePresentModeCount = 1;
+
 	pPresentModes[0] = fake_surface->presentMode;
 	
 	return VK_SUCCESS;
@@ -775,6 +777,8 @@ DisplayX_GetPhysicalDeviceSurfacePresentModes2EXT(VkPhysicalDevice physicalDevic
     	*pPresentModeCount = 1;
         return VK_SUCCESS;
  	}
+
+ 	*pPresentModeCount = 1;
 
  	pPresentModes[0] = fake_surface->presentMode;
 	
@@ -835,19 +839,23 @@ DisplayX_CreateSwapchainKHR(VkDevice device,
 {
 	Logger::log("trace", "Calling vkCreateSwapchainKHR");
 
-	auto dev = deviceDispatch[GetKey(device)];                              
+	VK_UNWRAP_NON_DISPATCHABLE_HANDLE(pCreateInfo->surface, struct fake_surface , fake_surface);
+
+	auto dev = deviceDispatch[GetKey(device)];
+	if (!dev || !fake_surface)
+		return VK_ERROR_INITIALIZATION_FAILED;
+		
 	VkLayerDispatchTable table = dev->table;
 	
 	struct fake_swapchain *swapchain = new struct fake_swapchain;
-	swapchain->imageCount = pCreateInfo->minImageCount;
+	
+	swapchain->imageCount = fake_surface->minImageCount + 1;
 	swapchain->format = pCreateInfo->imageFormat;
 	swapchain->colorSpace = pCreateInfo->imageColorSpace;
 	swapchain->width = pCreateInfo->imageExtent.width;
 	swapchain->height = pCreateInfo->imageExtent.height;
-	swapchain->presentMode = pCreateInfo->presentMode;
+	swapchain->presentMode = fake_surface->presentMode;
 	swapchain->device = dev;
-
-	VK_UNWRAP_NON_DISPATCHABLE_HANDLE(pCreateInfo->surface, struct fake_surface , fake_surface);
 	swapchain->surface = fake_surface;
 	swapchain->currentImage = 0;
 	swapchain->id = id.generate();
