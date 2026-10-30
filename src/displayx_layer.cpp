@@ -491,7 +491,9 @@ x11_set_string_property(xcb_connection_t *conn,
 
 const std::vector<VkSurfaceFormatKHR> supportedFormats = {
 	{ .format = VK_FORMAT_R8G8B8A8_UNORM, .colorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR },
-	{ .format = VK_FORMAT_B8G8R8A8_UNORM, .colorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR }
+	{ .format = VK_FORMAT_B8G8R8A8_UNORM, .colorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR },
+	{ .format = VK_FORMAT_R8G8B8A8_SRGB, .colorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR },
+	{ .format = VK_FORMAT_B8G8R8A8_SRGB, .colorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR }
 };
 
 const std::vector<VkPresentModeKHR> supportedPresentModes = {
@@ -525,10 +527,10 @@ DisplayX_CreateXcbSurfaceKHR(VkInstance instance,
 
 	const char *displayx_surface_format = getenv("DISPLAYX_SURFACE_FORMAT");
 	for (auto format : supportedFormats) {
-		if (displayx_surface_format && !strcmp(displayx_surface_format, "rgba8") && format.format == VK_FORMAT_B8G8R8A8_UNORM) 
+		if (displayx_surface_format && !strcmp(displayx_surface_format, "rgba8") && (format.format == VK_FORMAT_B8G8R8A8_UNORM || format.format == VK_FORMAT_B8G8R8A8_SRGB))
 			continue;
 			
-		if (displayx_surface_format && !strcmp(displayx_surface_format, "bgra8") && format.format == VK_FORMAT_R8G8B8A8_UNORM)
+		if (displayx_surface_format && !strcmp(displayx_surface_format, "bgra8") && (format.format == VK_FORMAT_R8G8B8A8_UNORM || format.format == VK_FORMAT_R8G8B8A8_SRGB))
 			continue;
 
 		fake_surf->formats.push_back(format);
@@ -574,10 +576,10 @@ DisplayX_CreateXlibSurfaceKHR(VkInstance instance,
 
 	const char *displayx_surface_format = getenv("DISPLAYX_SURFACE_FORMAT");
 	for (auto format : supportedFormats) {
-		if (displayx_surface_format && !strcmp(displayx_surface_format, "rgba8") && format.format == VK_FORMAT_B8G8R8A8_UNORM)
+		if (displayx_surface_format && !strcmp(displayx_surface_format, "rgba8") && (format.format == VK_FORMAT_B8G8R8A8_UNORM || format.format == VK_FORMAT_B8G8R8A8_SRGB))
 			continue;
 
-		if (displayx_surface_format && !strcmp(displayx_surface_format, "bgra8") && format.format == VK_FORMAT_R8G8B8A8_UNORM)
+		if (displayx_surface_format && !strcmp(displayx_surface_format, "bgra8") && (format.format == VK_FORMAT_R8G8B8A8_UNORM || format.format == VK_FORMAT_R8G8B8A8_SRGB))
 			continue;
 
 		fake_surf->formats.push_back(format);
