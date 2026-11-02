@@ -196,6 +196,35 @@ static void finish() {
 	close(stop_fd);
 }
 
+static void unlink_vk_struct(VkBaseInStructure *createInfo, const VkBaseInStructure **current, VkBaseInStructure **prev) {
+   if (!*prev)
+      createInfo->pNext = (*current)->pNext;
+   else
+      (*prev)->pNext = (*current)->pNext;
+
+   *current = (*current)->pNext;
+}
+
+static std::vector<const VkBaseInStructure *> unlink_from_chain(VkBaseInStructure *createInfo, std::vector<VkStructureType> types) {
+	const VkBaseInStructure *current = (VkBaseInStructure *)createInfo->pNext;
+	std::vector<const VkBaseInStructure *> unlinked;
+	VkBaseInStructure *prev = nullptr;
+
+	while (current != nullptr) {
+		auto it = std::find(types.begin(), types.end(), current->sType);
+		if (it != types.end()) {
+          	unlink_vk_struct(createInfo, &current, &prev);
+          	unlinked.push_back(current);
+        	continue;
+      	}
+      	
+      	prev = (VkBaseInStructure *)current;
+      	current = current->pNext;
+	}
+
+	return unlinked;
+}
+
 VK_LAYER_EXPORT VkResult VKAPI_CALL
 DisplayX_CreateInstance(const VkInstanceCreateInfo *pCreateInfo,
 						   const VkAllocationCallbacks *pAllocator,
@@ -230,7 +259,8 @@ DisplayX_CreateInstance(const VkInstanceCreateInfo *pCreateInfo,
 		enabledExtensions.insert(enabledExtensions.end(), createInfo.ppEnabledExtensionNames, createInfo.ppEnabledExtensionNames + createInfo.enabledExtensionCount);
 	}
 
-	enabledExtensions.push_back(VK_KHR_EXTERNAL_FENCE_CAPABILITIES_EXTENSION_NAME);
+	enabledExtensions.push_back(VK_KHR_EXTERNAL_SEMAPHORE_CAPABILITIES_EXTENSION_NAME);
+	enabledExtensions.push_back(VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME);
 	
 	createInfo.enabledExtensionCount = enabledExtensions.size();
 	createInfo.ppEnabledExtensionNames = enabledExtensions.data();
@@ -322,8 +352,8 @@ DisplayX_CreateDevice(VkPhysicalDevice physicalDevice,
     }
 
     enabledExtensions.push_back(VK_ANDROID_EXTERNAL_MEMORY_ANDROID_HARDWARE_BUFFER_EXTENSION_NAME);
-    enabledExtensions.push_back(VK_KHR_EXTERNAL_FENCE_EXTENSION_NAME);
-    enabledExtensions.push_back(VK_KHR_EXTERNAL_FENCE_FD_EXTENSION_NAME);
+    enabledExtensions.push_back(VK_KHR_EXTERNAL_SEMAPHORE_EXTENSION_NAME);
+    enabledExtensions.push_back(VK_KHR_EXTERNAL_SEMAPHORE_FD_EXTENSION_NAME);
     
     createInfo.enabledExtensionCount = enabledExtensions.size();
     createInfo.ppEnabledExtensionNames = enabledExtensions.data();
@@ -362,6 +392,7 @@ DisplayX_CreateDevice(VkPhysicalDevice physicalDevice,
     table.CmdBlitImage = (PFN_vkCmdBlitImage)gdpa(*pDevice, "vkCmdBlitImage");
     table.CreateSemaphore = (PFN_vkCreateSemaphore)gdpa(*pDevice, "vkCreateSemaphore");
     table.DestroySemaphore = (PFN_vkDestroySemaphore)gdpa(*pDevice, "vkDestroySemaphore");
+    table.GetSemaphoreFdKHR = (PFN_vkGetSemaphoreFdKHR)gdpa(*pDevice, "vkGetSemaphoreFdKHR");
     table.WaitForFences = (PFN_vkWaitForFences)gdpa(*pDevice, "vkWaitForFences");
     table.ResetFences = (PFN_vkResetFences)gdpa(*pDevice, "vkResetFences");
     table.DestroyFence = (PFN_vkDestroyFence)gdpa(*pDevice, "vkDestroyFence");
@@ -388,44 +419,27 @@ DisplayX_CreateDevice(VkPhysicalDevice physicalDevice,
 
 VK_LAYER_EXPORT void VKAPI_CALL
 DisplayX_GetDeviceQueue(VkDevice device,
-						   uint32_t queueFamilyIndex,
-						   uint32_t queueIndex,
-						   VkQueue *pQueue)
+						uint32_t queueFamilyIndex,
+						uint32_t queueIndex,
+						VkQueue *pQueue)
 {
 	Logger::log("trace", "Calling vkGetDeviceQueue");
 	  
 	auto dev = deviceDispatch[GetKey(device)];
+	if (!dev)
+		return;
+		
 	dev->table.GetDeviceQueue(device, queueFamilyIndex, queueIndex, pQueue);
 	
 	auto queue = std::make_shared<struct queue>();
 	queue->device = dev;
 	queue->handle = *pQueue;
-
-	VkFence fence;
-	VkExportFenceCreateInfo exportInfo{};
-	exportInfo.sType = VK_STRUCTURE_TYPE_EXPORT_FENCE_CREATE_INFO;
-	exportInfo.pNext = nullptr;
-	exportInfo.handleTypes = VK_EXTERNAL_FENCE_HANDLE_TYPE_SYNC_FD_BIT;
-	
-	VkFenceCreateInfo fenceCreateInfo{};
-	fenceCreateInfo.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
-	fenceCreateInfo.pNext = &exportInfo;
-	fenceCreateInfo.flags = 0;
-	
-	VkResult result = dev->table.CreateFence(device, &fenceCreateInfo, nullptr, &fence);	
-	if (result != VK_SUCCESS) {
-		Logger::log("error", "Failed to create queue default fence, result %d", result);
-	    return;
-	}
-	
-	auto f = std::make_unique<struct fence>();
-	f->handle = fence;
-	queue->fence = std::move(f);
 	      
 	{
 		scoped_lock l(global_lock);
 		queues[*pQueue] = queue;
 		dev->queue = queue;
+		dev->queueList.push_back(queue);
 	}
 }
 
@@ -437,38 +451,83 @@ DisplayX_GetDeviceQueue2(VkDevice device,
 	Logger::log("trace", "Calling vkGetDeviceQueue2");
 	  
 	auto dev = deviceDispatch[GetKey(device)];
+	if (!dev)
+		return;
+		
 	dev->table.GetDeviceQueue2(device, pQueueInfo, pQueue);
 	
 	auto queue = std::make_shared<struct queue>();
     queue->device = dev;
     queue->handle = *pQueue;
-
-    VkFence fence;
-    VkExportFenceCreateInfo exportInfo{};
-    exportInfo.sType = VK_STRUCTURE_TYPE_EXPORT_FENCE_CREATE_INFO;
-    exportInfo.pNext = nullptr;
-    exportInfo.handleTypes = VK_EXTERNAL_FENCE_HANDLE_TYPE_SYNC_FD_BIT;
-    
-    VkFenceCreateInfo fenceCreateInfo{};
-    fenceCreateInfo.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
-    fenceCreateInfo.pNext = &exportInfo;
-    fenceCreateInfo.flags = 0;
-    VkResult result = dev->table.CreateFence(device, &fenceCreateInfo, nullptr, &fence);
-    
-    if (result != VK_SUCCESS) {
-    	Logger::log("error", "Failed to create queue default fence, result %d", result);
-    	return;
-    }
-    
-    auto f = std::make_unique<struct fence>();
-    f->handle = fence;
-    queue->fence = std::move(f);
     
     {
     	scoped_lock l(global_lock);
      	queues[*pQueue] = queue;
      	dev->queue = queue;
+     	dev->queueList.push_back(queue);
      }
+}
+
+VK_LAYER_EXPORT VkResult VKAPI_CALL
+DisplayX_CreateSemaphore(VkDevice device,
+						 const VkSemaphoreCreateInfo* pCreateInfo,
+    					 const VkAllocationCallbacks* pAllocator,
+    					 VkSemaphore* pSemaphore)
+{
+	Logger::log("trace", "vkCreateSemaphore");
+	VkResult result;
+	const VkExportSemaphoreCreateInfo *pExportInfo = nullptr;
+	
+	auto dev = deviceDispatch[GetKey(device)];
+	if (!dev)
+		return VK_ERROR_INITIALIZATION_FAILED;
+
+	VkSemaphoreCreateInfo createInfo = *pCreateInfo;
+
+	auto unlink = unlink_from_chain((VkBaseInStructure *)&createInfo, { VK_STRUCTURE_TYPE_EXPORT_SEMAPHORE_CREATE_INFO });
+	if (unlink.size() > 0)
+		pExportInfo = reinterpret_cast<const VkExportSemaphoreCreateInfo *>(unlink[0]);
+    
+	VkExportSemaphoreCreateInfo exportInfo{};
+	exportInfo.sType = VK_STRUCTURE_TYPE_EXPORT_SEMAPHORE_CREATE_INFO;
+	exportInfo.pNext = pCreateInfo->pNext;
+	exportInfo.handleTypes = pExportInfo ? pExportInfo->handleTypes | VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT : VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT;
+
+	createInfo.pNext = &exportInfo;
+
+	result = dev->table.CreateSemaphore(device, &createInfo, pAllocator, pSemaphore);
+	if (result != VK_SUCCESS) {
+		Logger::log("error", "Failed to create semaphore, result %d", result);
+		return result;
+	}
+
+	auto semaphore = std::make_shared<struct semaphore>();
+	semaphore->handle = *pSemaphore;
+
+	{
+		scoped_lock l(global_lock);
+		semaphores[*pSemaphore] = semaphore;
+	}
+
+	return VK_SUCCESS;
+}
+
+VK_LAYER_EXPORT void VKAPI_CALL
+DisplayX_DestroySemaphore(VkDevice device,
+    					  VkSemaphore semaphore,
+    					  const VkAllocationCallbacks* pAllocator)
+{
+	Logger::log("trace", "vkDestroySemaphore");
+	
+	auto dev = deviceDispatch[GetKey(device)];
+	if (!dev || !semaphore)
+		return;
+
+	scoped_lock l(global_lock);
+
+	semaphores.erase(semaphore);
+	
+	dev->table.DestroySemaphore(device, semaphore, pAllocator);
 }
 
 static void
@@ -1186,7 +1245,8 @@ DisplayX_QueuePresentKHR(VkQueue queue,
 {
 	Logger::log("trace", "Calling vkQueuePresentKHR");
 	const VkPresentIdKHR *presentIdInfo = nullptr;
-	int sync_fence = -1;
+	int sync_fd = -1;
+	VkResult result;
 
 	auto q = queues[queue];
 
@@ -1206,20 +1266,46 @@ DisplayX_QueuePresentKHR(VkQueue queue,
 		current = current->pNext;
 	}
 
-	VkFenceGetFdInfoKHR getFence{};
-	getFence.sType = VK_STRUCTURE_TYPE_FENCE_GET_FD_INFO_KHR;
-	getFence.pNext = nullptr;
-	getFence.fence = q->fence->handle;
-	getFence.handleType = VK_EXTERNAL_FENCE_HANDLE_TYPE_SYNC_FD_BIT;
+	if (pPresentInfo->waitSemaphoreCount > 0) {
+		const char *name = "displayx";
+			
+		for (uint32_t i = 0; i < pPresentInfo->waitSemaphoreCount; i++) {
+			int fd = -1;
+				
+			VkSemaphoreGetFdInfoKHR fdInfo{};
+			fdInfo.sType = VK_STRUCTURE_TYPE_SEMAPHORE_GET_FD_INFO_KHR;
+			fdInfo.pNext = nullptr;
+			fdInfo.semaphore = pPresentInfo->pWaitSemaphores[i];
+			fdInfo.handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT;
+				
+			result = q->device->table.GetSemaphoreFdKHR(q->device->handle, &fdInfo, &fd);
+			if (result != VK_SUCCESS) {                                                                                
+				Logger::log("error", "Failed to extract semaphore payload, result %d", result);                        
+				if (sync_fd >= 0)
+					close(sync_fd);
 
-	VkSubmitInfo submitInfo{};
-	submitInfo.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
-	std::vector<VkPipelineStageFlags> waitStages(pPresentInfo->waitSemaphoreCount, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
-	submitInfo.pWaitDstStageMask = waitStages.data();
-	submitInfo.waitSemaphoreCount = pPresentInfo->waitSemaphoreCount;
-	submitInfo.pWaitSemaphores = pPresentInfo->pWaitSemaphores;
-	q->device->table.QueueSubmit(q->handle, 1, &submitInfo, q->fence->handle);
-	q->device->table.GetFenceFdKHR(q->device->handle, &getFence, &sync_fence);
+				sync_fd = -1;
+				break;
+			}
+
+			if (fd < 0)
+				continue;
+
+			if (sync_fd < 0) {
+				sync_fd = fd;
+				continue;
+			}
+
+			int next = sync_merge(name, sync_fd, fd);
+				
+			close(fd);
+			close(sync_fd);
+
+			sync_fd = next;
+			if (sync_fd < 0)
+				break;
+		}
+	}
 
 	for (uint32_t i = 0; i < pPresentInfo->swapchainCount; i++) {
 		VK_UNWRAP_NON_DISPATCHABLE_HANDLE(pPresentInfo->pSwapchains[i], struct fake_swapchain, fake_swapchain);
@@ -1238,14 +1324,15 @@ DisplayX_QueuePresentKHR(VkQueue queue,
 		memcpy(buf + 5, &index, 4);
 		memcpy(buf + 9, &present_id, 8);
 
-		int res = writeAncillaryRequest(displayx_server_fd, buf, 17, sync_fence);
+		int res = writeAncillaryRequest(displayx_server_fd, buf, 17, sync_fd);
 		if (res < 0)
 			return VK_ERROR_SURFACE_LOST_KHR;
 
 		fake_swapchain->images[index]->available = false;
 	}
 
-	close(sync_fence);
+	if (sync_fd >= 0)
+		close(sync_fd);
 	
 	return VK_SUCCESS;
 }
@@ -1293,14 +1380,16 @@ DisplayX_DestroyDevice(VkDevice device,
 	Logger::log("info", "Destroying device %p", device);
 
 	dev->table.DeviceWaitIdle(device);
-	
-	for (auto it = queues.begin(); it != queues.end();) {
-		dev->table.DestroyFence(device, it->second->fence->handle, nullptr);
-		it = queues.erase(it);
+
+	for (const auto& queue : dev->queueList) {
+		queues.erase(queue->handle);
 	}
+
+	dev->queueList.clear();
 	
-	dev->table.DestroyDevice(device, pAllocator);
 	deviceDispatch.erase(GetKey(device));
+
+	dev->table.DestroyDevice(device, pAllocator);
 }
 
 VK_LAYER_EXPORT VkResult VKAPI_CALL
@@ -1397,6 +1486,8 @@ DisplayX_GetDeviceProcAddr(VkDevice device,
 	GETPROCADDR(GetDeviceProcAddr);
 	GETPROCADDR(DestroyDevice);
 	GETPROCADDR(CreateDevice);
+	GETPROCADDR(CreateSemaphore);
+	GETPROCADDR(DestroySemaphore);
 	GETPROCADDR(EnumerateDeviceLayerProperties);
 	GETPROCADDR(EnumerateDeviceExtensionProperties);
 	GETPROCADDR(CreateSwapchainKHR);

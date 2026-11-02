@@ -7,13 +7,11 @@
 #include <vulkan/vulkan.h>
 #include <unistd.h>
 #include <unordered_map>
-#include <android/hardware_buffer.h>
 #include <mutex>
 #include <X11/Xlib-xcb.h>
 #include <X11/Xlib.h>
 #include <xcb/xcb.h>
 #include <sys/epoll.h>
-#include <libsync.h>
 #include <vulkan/vulkan_xcb.h>
 #include <vulkan/vulkan_xlib.h>
 #include <vector>
@@ -23,6 +21,9 @@
 #include <sys/un.h>
 #include <memory>
 #include <cstring>
+
+#include <android/hardware_buffer.h>
+#include <libsync.h>
 
 #undef VK_LAYER_EXPORT
 #if defined(WIN32)
@@ -47,6 +48,8 @@ std::unordered_map<void *, VkInstance> instanceMap;
 std::unordered_map<void *, std::shared_ptr<struct device>> deviceDispatch;                             
 std::unordered_map<uint8_t, struct fake_swapchain *> swapchains;
 std::unordered_map<VkQueue, std::shared_ptr<struct queue>> queues;
+std::unordered_map<VkSemaphore, std::shared_ptr<struct semaphore>> semaphores;
+
 ID id;
 std::mutex global_lock;
 
@@ -61,15 +64,13 @@ typedef std::lock_guard<std::mutex> scoped_lock;
 if (!strcmp(pName, "vk" #func)) \
     return (PFN_vkVoidFunction)&DisplayX_##func;
 
-struct fence {
-	VkFence handle;
-	int sync_fd;
+struct semaphore {
+	VkSemaphore handle;
 };
 
 struct queue {
 	std::shared_ptr<struct device> device;
 	VkQueue handle;
-	std::unique_ptr<struct fence> fence;
 };
 
 struct device {
@@ -77,6 +78,7 @@ struct device {
 	VkDevice handle;
 	VkLayerDispatchTable table;
 	std::shared_ptr<struct queue> queue;
+	std::vector<std::shared_ptr<struct queue>> queueList;
 };
 
 struct fake_surface {
@@ -86,7 +88,6 @@ struct fake_surface {
 	std::vector<VkSurfaceFormatKHR> formats;
 	VkPresentModeKHR presentMode;
 	uint32_t minImageCount;
-	VkExtent2D extent;
 };
 
 struct fake_swapchain_image {
