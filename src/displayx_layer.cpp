@@ -358,6 +358,18 @@ DisplayX_CreateDevice(VkPhysicalDevice physicalDevice,
     createInfo.enabledExtensionCount = enabledExtensions.size();
     createInfo.ppEnabledExtensionNames = enabledExtensions.data();
 
+    std::vector<VkDeviceQueueCreateInfo> queueInfos(createInfo.pQueueCreateInfos, createInfo.pQueueCreateInfos + createInfo.queueCreateInfoCount);
+    std::vector<float> queuePriorities(createInfo.pQueueCreateInfos[0].pQueuePriorities, createInfo.pQueueCreateInfos->pQueuePriorities + createInfo.pQueueCreateInfos[0].queueCount);
+
+    auto family = queueInfos[0].queueFamilyIndex;
+    auto count = queueInfos[0].queueCount;
+
+    queueInfos[0].queueCount = count + 1;
+    queuePriorities.push_back(1.0f);
+
+    queueInfos[0].pQueuePriorities = queuePriorities.data();
+    createInfo.pQueueCreateInfos = queueInfos.data();
+
     PFN_vkCreateDevice createDevice = (PFN_vkCreateDevice)gipa(instance, "vkCreateDevice");
     result = createDevice(physicalDevice, &createInfo, pAllocator, pDevice);
 
@@ -409,6 +421,12 @@ DisplayX_CreateDevice(VkPhysicalDevice physicalDevice,
     device->physical = physicalDevice;
     device->table = table;
 
+    auto queue = std::make_shared<struct queue>();
+    queue->device = device;
+    table.GetDeviceQueue(*pDevice, family, count, &queue->handle);
+
+    device->queue = queue;
+
 	{
 		scoped_lock l(global_lock);
     	deviceDispatch[GetKey(*pDevice)] = device;
@@ -438,7 +456,6 @@ DisplayX_GetDeviceQueue(VkDevice device,
 	{
 		scoped_lock l(global_lock);
 		queues[*pQueue] = queue;
-		dev->queue = queue;
 		dev->queueList.push_back(queue);
 	}
 }
@@ -463,7 +480,6 @@ DisplayX_GetDeviceQueue2(VkDevice device,
     {
     	scoped_lock l(global_lock);
      	queues[*pQueue] = queue;
-     	dev->queue = queue;
      	dev->queueList.push_back(queue);
      }
 }
