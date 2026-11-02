@@ -205,16 +205,16 @@ static void unlink_vk_struct(VkBaseInStructure *createInfo, const VkBaseInStruct
    *current = (*current)->pNext;
 }
 
-static std::vector<const VkBaseInStructure *> unlink_from_chain(VkBaseInStructure *createInfo, std::vector<VkStructureType> types) {
-	const VkBaseInStructure *current = (VkBaseInStructure *)createInfo->pNext;
+static std::vector<const VkBaseInStructure *> unlink_from_chain(VkBaseInStructure *info, std::vector<VkStructureType> types) {
+	const VkBaseInStructure *current = (VkBaseInStructure *)info->pNext;
 	std::vector<const VkBaseInStructure *> unlinked;
 	VkBaseInStructure *prev = nullptr;
 
 	while (current != nullptr) {
 		auto it = std::find(types.begin(), types.end(), current->sType);
 		if (it != types.end()) {
-          	unlink_vk_struct(createInfo, &current, &prev);
           	unlinked.push_back(current);
+          	unlink_vk_struct(info, &current, &prev);
         	continue;
       	}
       	
@@ -223,6 +223,21 @@ static std::vector<const VkBaseInStructure *> unlink_from_chain(VkBaseInStructur
 	}
 
 	return unlinked;
+}
+
+static std::vector<const VkBaseInStructure *> get_from_chain(VkBaseInStructure *info, std::vector<VkStructureType> types) {
+    const VkBaseInStructure *current = (VkBaseInStructure *)info->pNext;
+    std::vector<const VkBaseInStructure *> requested;
+
+    while (current != nullptr) {
+        auto it = std::find(types.begin(), types.end(), current->sType);
+        if (it != types.end())
+            requested.push_back(current);
+
+        current = current->pNext;
+    }
+
+    return requested;
 }
 
 VK_LAYER_EXPORT VkResult VKAPI_CALL
@@ -1260,27 +1275,15 @@ DisplayX_QueuePresentKHR(VkQueue queue,
 						 const VkPresentInfoKHR *pPresentInfo)
 {
 	Logger::log("trace", "Calling vkQueuePresentKHR");
-	const VkPresentIdKHR *presentIdInfo = nullptr;
+	const VkPresentIdKHR *pPresentId = nullptr;
 	int sync_fd = -1;
 	VkResult result;
 
 	auto q = queues[queue];
 
-	const VkBaseInStructure *current = reinterpret_cast<const VkBaseInStructure *>(pPresentInfo->pNext);
-	while(current) {
-		switch (current->sType) {
-			case VK_STRUCTURE_TYPE_PRESENT_ID_KHR:
-			{
-				presentIdInfo = reinterpret_cast<const VkPresentIdKHR *>(current);
-				break;
-			}
-			default: 
-			{
-				break;
-			}
-		}
-		current = current->pNext;
-	}
+	auto structs = get_from_chain((VkBaseInStructure *)pPresentInfo, { VK_STRUCTURE_TYPE_PRESENT_ID_KHR });
+	if (structs.size() > 0)
+		pPresentId = reinterpret_cast<const VkPresentIdKHR *>(structs[0]);
 
 	if (pPresentInfo->waitSemaphoreCount > 0) {
 		const char *name = "displayx";
@@ -1329,8 +1332,8 @@ DisplayX_QueuePresentKHR(VkQueue queue,
 		uint64_t present_id = UINT64_MAX;
 		uint32_t index = pPresentInfo->pImageIndices[i];
 		
-		if (presentIdInfo)
-			present_id = presentIdInfo->pPresentIds[i];
+		if (pPresentId)
+			present_id = pPresentId->pPresentIds[i];
 
 		uint32_t requestCode = DisplayXCodes::PRESENT;
 		char buf[32];
