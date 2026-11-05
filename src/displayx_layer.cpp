@@ -45,6 +45,13 @@ static int writeAncillaryRequest(int fd, void *data, size_t len, int ancillaryFd
 	return 0;	
 }
 
+static int64_t getCurrentTimeNanos() {                                                                              
+	struct timespec ts{};
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return static_cast<int64_t>(ts.tv_sec) * 1000000000LL + ts.tv_nsec;
+}
+
+
 static void networkThreadLoop() {
 	static constexpr int MAX_EVENTS = 1024;
 
@@ -93,11 +100,11 @@ static void networkThreadLoop() {
 	     
 	    	if (events[i].events & EPOLLIN) {
 	    		uint32_t requestCode;
-	    		char buf[32];
+	    		char buf[1024];
 
 	    		struct iovec iov{};
 	    		iov.iov_base = buf;
-	    		iov.iov_len = 32;
+	    		iov.iov_len = 1024;
 	    		            
 	    		std::vector<char> control_buf(CMSG_SPACE(sizeof(int)));
 	    		                    
@@ -136,39 +143,55 @@ static void networkThreadLoop() {
 	        	switch (requestCode) {
 	        		case DisplayXCodes::PRESENT_COMPLETE:
 	            	{
-	            		if (static_cast<size_t>(size) < 17)
+	            		if (static_cast<size_t>(size) < 8)
 	            			continue;
 
-	            		uint8_t id;
-	            		uint32_t index;
-	            		uint64_t presentId;
+	            		uint32_t swapchainCount;
+	            		memcpy(&swapchainCount, buf + 4, 4);
 
-	            		memcpy(&id, buf + 4, 1);
-	            		memcpy(&index, buf + 5, 4);
-	            		memcpy(&presentId, buf + 9, 8);
+						uint32_t start = 8;
 
-	                	auto lock = std::unique_lock<std::mutex>(global_lock);
-	                		
-	                	auto it = swapchains.find(id);
-	                	if (it == swapchains.end())
-	                		continue;
+	            		for (uint32_t i = 0; i < swapchainCount; i++) {
+	            			uint8_t id;
+	            			uint64_t presentId;
+	            			uint32_t indexCount;
+	            			
+							memcpy(&id, buf + start, 1);
+							start = start + 1;
 
-	                	auto swapchain = it->second;
+							memcpy(&presentId, buf + start, 8);
+							start = start + 8;
+							
+							memcpy(&indexCount, buf + start, 4);
+							start = start + 4;
+							
+							std::vector<uint32_t> indexes(indexCount);
+							memcpy(indexes.data(), buf + start, indexCount * sizeof(uint32_t));
+							start = start + indexCount * sizeof(uint32_t);
 
-	                	lock.unlock();
+							{
+								scoped_lock l(global_lock);
+								
+								auto it = swapchains.find(id);
+								if (it == swapchains.end())
+									continue;
 
-	                	{
-	                		auto lock = std::unique_lock<std::mutex>(swapchain->mtx);
+								auto swapchain = it->second;
 
-	                		if (presentId != UINT64_MAX)
-	                			swapchain->presentId = presentId;
-	                			
-	                		if (swapchain->presentMode == VK_PRESENT_MODE_FIFO_KHR)
-	                			swapchain->images[index]->available = true;
-	                
-	                		swapchain->cv.notify_all();
-	                	}	
-	                	
+								if (presentId != UINT64_MAX) {
+									unique_lock lock(swapchain->presentMtx);
+									swapchain->presentId = presentId;
+									swapchain->presentCv.notify_all();
+								}
+									
+								for (auto &index : indexes) {
+									unique_lock lock(swapchain->acquireMtx);
+									swapchain->images[index]->available = true;
+									if (swapchain->presentMode == VK_PRESENT_MODE_FIFO_KHR)
+										swapchain->acquireCv.notify_all();
+								}
+							}
+	            		}
 	                	break;
 	            	}
 	            	default:
@@ -1130,25 +1153,29 @@ static bool find_available_image(struct fake_swapchain *swapchain) {
 
 VK_LAYER_EXPORT VkResult VKAPI_CALL
 DisplayX_AcquireNextImageKHR(VkDevice device,
-								VkSwapchainKHR swapchain,
-								uint64_t timeout,
-								VkSemaphore semaphore,
-								VkFence fence,
-								uint32_t *pImageIndex)
+							 VkSwapchainKHR swapchain,
+						     uint64_t timeout,
+							 VkSemaphore semaphore,
+						     VkFence fence,
+							 uint32_t *pImageIndex)
 {
 	Logger::log("trace", "Calling vkAcquireNextImageKHR");
 	
 	VK_UNWRAP_NON_DISPATCHABLE_HANDLE(swapchain, struct fake_swapchain, fake_swapchain)
+
+	auto dev = deviceDispatch[GetKey(device)];
+	if (!dev || !fake_swapchain)
+		return VK_ERROR_INITIALIZATION_FAILED;
 	
 	{
-		auto lock = std::unique_lock<std::mutex>(fake_swapchain->mtx);
+		unique_lock lock(fake_swapchain->acquireMtx);
 
 		if (fake_swapchain->presentMode == VK_PRESENT_MODE_FIFO_KHR) {
 			if (timeout == UINT64_MAX) {
-				fake_swapchain->cv.wait(lock, [&] { return find_available_image(fake_swapchain); });
+				fake_swapchain->acquireCv.wait(lock, [&] { return find_available_image(fake_swapchain); });
 			}
 			else {
-				auto status = fake_swapchain->cv.wait_for(lock, std::chrono::nanoseconds(timeout), [&] { return find_available_image(fake_swapchain); });
+				auto status = fake_swapchain->acquireCv.wait_for(lock, std::chrono::nanoseconds(timeout), [&] { return find_available_image(fake_swapchain); });
 				if (!status) {
 					Logger::log("error", "vkAcquireNextImageKHR has timed out");
 					return VK_TIMEOUT;
@@ -1165,8 +1192,6 @@ DisplayX_AcquireNextImageKHR(VkDevice device,
 	}
 
     if (fence != VK_NULL_HANDLE || semaphore != VK_NULL_HANDLE) {
-        scoped_lock l(global_lock);
-        auto dev = deviceDispatch[GetKey(device)];
         auto q = dev->queue;
         VkSubmitInfo submitInfo{};
         submitInfo.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
@@ -1181,24 +1206,29 @@ DisplayX_AcquireNextImageKHR(VkDevice device,
 
 VK_LAYER_EXPORT VkResult VKAPI_CALL
 DisplayX_AcquireNextImage2KHR(VkDevice device,
-								 const VkAcquireNextImageInfoKHR* pAcquireInfo,
-								 uint32_t *pImageIndex)
+							  const VkAcquireNextImageInfoKHR* pAcquireInfo,
+							  uint32_t *pImageIndex)
 {
 	Logger::log("trace", "Calling vkAcquireNextImage2KHR");
 	
 	VK_UNWRAP_NON_DISPATCHABLE_HANDLE(pAcquireInfo->swapchain, struct fake_swapchain, fake_swapchain)
 
+	auto dev = deviceDispatch[GetKey(device)];
+    if (!dev || !fake_swapchain) {
+    	return VK_ERROR_INITIALIZATION_FAILED;
+    }
+              
 	{
-  		auto lock = std::unique_lock<std::mutex>(fake_swapchain->mtx);
-
+  		unique_lock lock(fake_swapchain->acquireMtx);
+ 	    	
     	if (fake_swapchain->presentMode == VK_PRESENT_MODE_FIFO_KHR) {
         	auto timeout = pAcquireInfo->timeout;
         	
         	if (timeout == UINT64_MAX) {
-            	fake_swapchain->cv.wait(lock, [&] { return find_available_image(fake_swapchain); });
+            	fake_swapchain->acquireCv.wait(lock, [&] { return find_available_image(fake_swapchain); });
         	}
         	else {
-            	auto status = fake_swapchain->cv.wait_for(lock, std::chrono::nanoseconds(timeout), [&] { return find_available_image(fake_swapchain); });
+            	auto status = fake_swapchain->acquireCv.wait_for(lock, std::chrono::nanoseconds(timeout), [&] { return find_available_image(fake_swapchain); });
             	if (!status) {
                 	Logger::log("error", "vkAcquireNextImageKHR has timed out");
                 	return VK_TIMEOUT;
@@ -1215,8 +1245,6 @@ DisplayX_AcquireNextImage2KHR(VkDevice device,
 	}
 
 	if (pAcquireInfo->fence != VK_NULL_HANDLE || pAcquireInfo->semaphore != VK_NULL_HANDLE) {
-    	scoped_lock l(global_lock);
-    	auto dev = deviceDispatch[GetKey(device)];
     	auto q = dev->queue;
     	VkSubmitInfo submitInfo{};
     	submitInfo.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
@@ -1367,19 +1395,21 @@ DisplayX_WaitForPresentKHR(VkDevice device,
 
 	if (fake_swapchain->presentId >= presentId || fake_swapchain->presentId == 0 || fake_swapchain->presentId == UINT64_MAX)
     	return VK_SUCCESS;
-    	
-	auto lock = std::unique_lock<std::mutex>(fake_swapchain->mtx);
-
+    
+	unique_lock lock(fake_swapchain->presentMtx);
+	
 	if (timeout == UINT64_MAX) {
-		fake_swapchain->cv.wait(lock, [&] { return fake_swapchain->presentId >= presentId; });
+		fake_swapchain->presentCv.wait(lock, [&] { return fake_swapchain->presentId >= presentId; });
 	}
 	else {
-		auto status = fake_swapchain->cv.wait_for(lock, std::chrono::nanoseconds(timeout), [&] { return fake_swapchain->presentId >= presentId; });
+		auto status = fake_swapchain->presentCv.wait_for(lock, std::chrono::nanoseconds(timeout), [&] { return fake_swapchain->presentId >= presentId; });
 		if (!status) {
 			Logger::log("error", "vkWaitForPresentKHR has timed out");
 			return VK_TIMEOUT;
 		}
 	}
+	
+	lock.unlock();
 	
 	return VK_SUCCESS;
 }
@@ -1399,11 +1429,11 @@ DisplayX_DestroyDevice(VkDevice device,
 	Logger::log("info", "Destroying device %p", device);
 
 	dev->table.DeviceWaitIdle(device);
-
+	
 	for (const auto& queue : dev->queueList) {
 		queues.erase(queue->handle);
 	}
-
+	
 	dev->queueList.clear();
 	
 	deviceDispatch.erase(GetKey(device));

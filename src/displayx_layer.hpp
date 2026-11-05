@@ -59,6 +59,7 @@ int epoll_fd;
 int stop_fd;
 
 typedef std::lock_guard<std::mutex> scoped_lock;
+typedef std::unique_lock<std::mutex> unique_lock;
 
 #define GETPROCADDR(func) \
 if (!strcmp(pName, "vk" #func)) \
@@ -112,8 +113,12 @@ struct fake_swapchain {
 	uint32_t currentImage;
 	uint8_t id;
 	uint64_t presentId;
-	std::mutex mtx;
-	std::condition_variable cv;
+
+	std::mutex acquireMtx;
+	std::condition_variable acquireCv;
+
+	std::mutex presentMtx;
+	std::condition_variable presentCv;
 };
 
 namespace DisplayXCodes {
