@@ -139,7 +139,11 @@ static void networkThreadLoop() {
 							
 							std::vector<uint32_t> indexes(indexCount);
 							memcpy(indexes.data(), buf + start, indexCount * sizeof(uint32_t));
+							
 							start = start + indexCount * sizeof(uint32_t);
+							
+							if (static_cast<size_t>(size) < start)
+								continue;
 							
 							{
 								scoped_lock l(global_lock);
@@ -163,6 +167,29 @@ static void networkThreadLoop() {
 							}
 	            		}
 	                	break;
+	            	}
+	            	case DisplayXCodes::RESET_STATE:
+	            	{    
+	            		if (static_cast<size_t>(size) < 5)
+	            			continue;
+
+	            		uint8_t id;
+
+	            		memcpy(&id, buf + 4, 1);
+						
+						{
+							scoped_lock l(global_lock);
+
+							Logger::log("info", "Restoring swapchain state %d", id);
+	            			
+	            			auto swapchain = getSwapchain(id);
+	            			if (!swapchain)
+	            				continue;
+
+							swapchain->valid = false;
+	            			swapchain->presentCv.notify_all();
+	            			swapchain->acquireCv.notify_all();
+	            		}
 	            	}
 	            	default:
 	            		break;            
@@ -1018,6 +1045,7 @@ DisplayX_CreateSwapchainKHR(VkDevice device,
 	swapchain->currentImage = 0;
 	swapchain->id = id.generate();
 	swapchain->presentId = 0;
+	swapchain->valid = true;
 
 	swapchain->images.resize(swapchain->imageCount);
 
@@ -1211,22 +1239,28 @@ DisplayX_AcquireNextImageKHR(VkDevice device,
 	auto dev = getDevice(GetKey(device));
 	if (!dev || !fake_swapchain)
 		return VK_ERROR_INITIALIZATION_FAILED;
+
+	if (!fake_swapchain->valid)
+		return VK_ERROR_OUT_OF_DATE_KHR;
 	
 	{
 		unique_lock lock(fake_swapchain->acquireMtx);
 
 		if (fake_swapchain->presentMode == VK_PRESENT_MODE_FIFO_KHR) {
 			if (timeout == UINT64_MAX) {
-				fake_swapchain->acquireCv.wait(lock, [&] { return find_available_image(fake_swapchain); });
+				fake_swapchain->acquireCv.wait(lock, [&] { return !fake_swapchain->valid || find_available_image(fake_swapchain); });
 			}
 			else {
-				auto status = fake_swapchain->acquireCv.wait_for(lock, std::chrono::nanoseconds(timeout), [&] { return find_available_image(fake_swapchain); });
+				auto status = fake_swapchain->acquireCv.wait_for(lock, std::chrono::nanoseconds(timeout), [&] { return !fake_swapchain->valid || find_available_image(fake_swapchain); });
 				if (!status) {
 					Logger::log("error", "vkAcquireNextImageKHR has timed out");
 					return VK_TIMEOUT;
 				}
 			}			
 		}
+
+		if (!fake_swapchain->valid)
+			return VK_ERROR_OUT_OF_DATE_KHR;
 
 		auto index = fake_swapchain->currentImage;
 		fake_swapchain->images[index]->available = false;
@@ -1262,6 +1296,10 @@ DisplayX_AcquireNextImage2KHR(VkDevice device,
     if (!dev || !fake_swapchain) {
     	return VK_ERROR_INITIALIZATION_FAILED;
     }
+
+    if (!fake_swapchain->valid) {
+    	return VK_ERROR_OUT_OF_DATE_KHR;
+    }
               
 	{
   		unique_lock lock(fake_swapchain->acquireMtx);
@@ -1270,22 +1308,24 @@ DisplayX_AcquireNextImage2KHR(VkDevice device,
         	auto timeout = pAcquireInfo->timeout;
         	
         	if (timeout == UINT64_MAX) {
-            	fake_swapchain->acquireCv.wait(lock, [&] { return find_available_image(fake_swapchain); });
+            	fake_swapchain->acquireCv.wait(lock, [&] { return !fake_swapchain->valid || find_available_image(fake_swapchain); });
         	}
         	else {
-            	auto status = fake_swapchain->acquireCv.wait_for(lock, std::chrono::nanoseconds(timeout), [&] { return find_available_image(fake_swapchain); });
+            	auto status = fake_swapchain->acquireCv.wait_for(lock, std::chrono::nanoseconds(timeout), [&] { return !fake_swapchain->valid || find_available_image(fake_swapchain); });
             	if (!status) {
                 	Logger::log("error", "vkAcquireNextImageKHR has timed out");
                 	return VK_TIMEOUT;
             	}
         	}
     	}
-    	else {
-         	auto index = fake_swapchain->currentImage;
-            fake_swapchain->images[index]->available = true;
-    	}
 
-    	*pImageIndex = fake_swapchain->currentImage;
+		if (!fake_swapchain->valid)
+        	return VK_ERROR_OUT_OF_DATE_KHR;
+
+    	auto index = fake_swapchain->currentImage;
+    	fake_swapchain->images[index]->available = false;
+    	*pImageIndex = index;
+    	
     	fake_swapchain->currentImage = (fake_swapchain->currentImage + 1) % fake_swapchain->imageCount;
 	}
 
@@ -1442,23 +1482,32 @@ DisplayX_WaitForPresentKHR(VkDevice device,
 	if (!fake_swapchain)
 		return VK_ERROR_INITIALIZATION_FAILED;
 
+	if (!fake_swapchain->valid)
+		return VK_ERROR_OUT_OF_DATE_KHR;
+
 	if (fake_swapchain->presentId >= presentId || fake_swapchain->presentId == 0)
     	return VK_SUCCESS;
     
 	unique_lock lock(fake_swapchain->presentMtx);
 	
 	if (timeout == UINT64_MAX) {
-		fake_swapchain->presentCv.wait(lock, [&] { return fake_swapchain->presentId >= presentId; });
+		fake_swapchain->presentCv.wait(lock, [&] { return !fake_swapchain->valid || fake_swapchain->presentId >= presentId; });
 	}
 	else {
-		auto status = fake_swapchain->presentCv.wait_for(lock, std::chrono::nanoseconds(timeout), [&] { return fake_swapchain->presentId >= presentId; });
+		auto status = fake_swapchain->presentCv.wait_for(lock, std::chrono::nanoseconds(timeout), [&] { return !fake_swapchain->valid || fake_swapchain->presentId >= presentId; });
 		if (!status) {
 			Logger::log("error", "vkWaitForPresentKHR has timed out");
 			return VK_TIMEOUT;
 		}
 	}
-	
+
+	if (fake_swapchain->presentId >= presentId)
+        return VK_SUCCESS;
+
 	lock.unlock();
+
+	if (!fake_swapchain->valid)
+		return VK_ERROR_OUT_OF_DATE_KHR;
 	
 	return VK_SUCCESS;
 }

@@ -119,6 +119,7 @@ struct fake_swapchain {
 	uint32_t currentImage;
 	uint8_t id;
 	uint64_t presentId;
+	std::atomic_bool valid;
 
 	std::mutex acquireMtx;
 	std::condition_variable acquireCv;
@@ -172,4 +173,5 @@ namespace DisplayXCodes {
 	static constexpr int DESTROY_SWAPCHAIN = 2;
 	static constexpr int PRESENT = 3;
 	static constexpr int PRESENT_COMPLETE = 4;
+	static constexpr int RESET_STATE = 5;
 }
