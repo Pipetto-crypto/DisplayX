@@ -1,7 +1,5 @@
 #include "displayx_layer.hpp"
 
-std::atomic_bool stopped = false;
-
 static int writeRequest(int fd, const void *data, size_t len) {
 	const char *buf = (const char *)data;
 
@@ -51,43 +49,17 @@ static int64_t getCurrentTimeNanos() {
     return static_cast<int64_t>(ts.tv_sec) * 1000000000LL + ts.tv_nsec;
 }
 
-
 static void networkThreadLoop() {
 	static constexpr int MAX_EVENTS = 1024;
-
-	int n, res;
-
-	displayx_server_fd = socket(AF_UNIX, SOCK_SEQPACKET, 0);
-
-	struct sockaddr_un addr{};
-	addr.sun_family = AF_UNIX;
-    const char *sock_name = "displayx";
-	size_t name_len = strlen(sock_name);
-	memcpy(addr.sun_path + 1, sock_name, name_len);
-	addr.sun_path[0] = '\0';
-	socklen_t len = offsetof(struct sockaddr_un, sun_path) + 1 + name_len;
-	res = connect(displayx_server_fd, (struct sockaddr *)&addr, len);
-	if (res == -1) 
-		return;
-    
-	struct epoll_event event{};
-	
-	event.data.fd = displayx_server_fd;
-	event.events = EPOLLIN;
-	epoll_ctl(epoll_fd, EPOLL_CTL_ADD, displayx_server_fd, &event);
-	
-	event.data.fd = stop_fd;
-	event.events = EPOLLIN;
-	epoll_ctl(epoll_fd, EPOLL_CTL_ADD, stop_fd, &event);
 	
 	std::array<struct epoll_event, MAX_EVENTS> events;
 
 	Logger::log("info", "Spawning listening thread %d waiting for upcoming requests", gettid());
-	
+
+	int n;
 	while (!stopped && (n = epoll_wait(epoll_fd, events.data(), events.size(), -1))) {
 		if (stopped) {
 			Logger::log("info", "Killing listening thread %d", gettid());
-			close(displayx_server_fd);
 			return;
 		}
 		
@@ -168,28 +140,26 @@ static void networkThreadLoop() {
 							std::vector<uint32_t> indexes(indexCount);
 							memcpy(indexes.data(), buf + start, indexCount * sizeof(uint32_t));
 							start = start + indexCount * sizeof(uint32_t);
-
+							
 							{
 								scoped_lock l(global_lock);
-								
-								auto it = swapchains.find(id);
-								if (it == swapchains.end())
+							
+								auto swapchain = getSwapchain(id);
+								if (!swapchain)
 									continue;
-
-								auto swapchain = it->second;
 
 								if (presentId != UINT64_MAX) {
 									unique_lock lock(swapchain->presentMtx);
 									swapchain->presentId = presentId;
 									swapchain->presentCv.notify_all();
 								}
-									
-								for (auto &index : indexes) {
-									unique_lock lock(swapchain->acquireMtx);
+
+								unique_lock lock(swapchain->acquireMtx);
+								for (auto &index : indexes)
 									swapchain->images[index]->available = true;
-									if (swapchain->presentMode == VK_PRESENT_MODE_FIFO_KHR)
-										swapchain->acquireCv.notify_all();
-								}
+								
+								if (swapchain->presentMode == VK_PRESENT_MODE_FIFO_KHR)
+									swapchain->acquireCv.notify_all();
 							}
 	            		}
 	                	break;
@@ -203,9 +173,16 @@ static void networkThreadLoop() {
 }
 
 __attribute__((constructor))
-static void init() {
-	epoll_fd = epoll_create1(0);                    
+static void init() {                
 	stop_fd = eventfd(0, EFD_NONBLOCK);
+	epoll_fd = epoll_create1(0);
+
+	struct epoll_event event{};
+	event.data.fd = stop_fd;
+	event.events = EPOLLIN;
+	epoll_ctl(epoll_fd, EPOLL_CTL_ADD, stop_fd, &event);
+
+	stopped = false;
 	networkListeningThread = std::thread(networkThreadLoop);
 }
 
@@ -214,7 +191,10 @@ static void finish() {
 	stopped = true;
 	int val = 1;
 	write(stop_fd, &val, 4);
-	if (networkListeningThread.joinable()) networkListeningThread.join();
+	
+	if (networkListeningThread.joinable()) 
+		networkListeningThread.join();
+		
 	close(epoll_fd);
 	close(stop_fd);
 }
@@ -265,8 +245,8 @@ static std::vector<const VkBaseInStructure *> get_from_chain(VkBaseInStructure *
 
 VK_LAYER_EXPORT VkResult VKAPI_CALL
 DisplayX_CreateInstance(const VkInstanceCreateInfo *pCreateInfo,
-						   const VkAllocationCallbacks *pAllocator,
-						   VkInstance *pInstance)
+						const VkAllocationCallbacks *pAllocator,
+						VkInstance *pInstance)
 {	
 	Logger::log("trace", "Calling vkCreateInstance");
 	
@@ -319,10 +299,13 @@ DisplayX_CreateInstance(const VkInstanceCreateInfo *pCreateInfo,
     table.GetPhysicalDeviceMemoryProperties = (PFN_vkGetPhysicalDeviceMemoryProperties)gip(*pInstance, "vkGetPhysicalDeviceMemoryProperties");
     table.EnumerateDeviceExtensionProperties = (PFN_vkEnumerateDeviceExtensionProperties)gip(*pInstance, "vkEnumerateDeviceExtensionProperties");
 
+    auto instance = std::make_shared<struct instance>();
+    instance->table = table;
+    instance->handle = *pInstance;
+
 	{
 		scoped_lock l(global_lock);
-    	instanceMap[GetKey(*pInstance)] = *pInstance;
-  		instanceDispatch[GetKey(*pInstance)] = table;
+    	instanceMap[GetKey(*pInstance)] = instance;
 	}
 	
     return VK_SUCCESS;
@@ -333,18 +316,20 @@ DisplayX_DestroyInstance(VkInstance instance,
 						 const VkAllocationCallbacks *pAllocator)
 {
 	Logger::log("trace", "Calling vkDestroyInstance");
-	
+
 	if (!instance)
 		return;
 
 	scoped_lock l(global_lock);
 
 	Logger::log("info", "Destroying instance %p", instance);
-		
-	VkLayerInstanceDispatchTable table = instanceDispatch[GetKey(instance)];
-	table.DestroyInstance(instance, pAllocator);
-	instanceDispatch.erase(GetKey(instance));
+
+	auto inst = getInstance(GetKey(instance));
+	if (!inst)
+		return;
+
 	instanceMap.erase(GetKey(instance));
+	inst->table.DestroyInstance(instance, pAllocator);
 }
 
 VK_LAYER_EXPORT VkResult VKAPI_CALL
@@ -374,8 +359,8 @@ DisplayX_CreateDevice(VkPhysicalDevice physicalDevice,
     PFN_vkGetDeviceProcAddr gdpa = layerCreateInfo->u.pLayerInfo->pfnNextGetDeviceProcAddr;
 	layerCreateInfo->u.pLayerInfo = layerCreateInfo->u.pLayerInfo->pNext;
 
-    VkInstance instance = instanceMap[GetKey(physicalDevice)];
-    if (instance == VK_NULL_HANDLE) {
+    auto inst = instanceMap[GetKey(physicalDevice)];
+    if (!inst) {
     	Logger::log("error", "Failed to query instance");
     	return VK_ERROR_INITIALIZATION_FAILED;
     }
@@ -408,7 +393,7 @@ DisplayX_CreateDevice(VkPhysicalDevice physicalDevice,
     queueInfos[0].pQueuePriorities = queuePriorities.data();
     createInfo.pQueueCreateInfos = queueInfos.data();
 
-    PFN_vkCreateDevice createDevice = (PFN_vkCreateDevice)gipa(instance, "vkCreateDevice");
+    PFN_vkCreateDevice createDevice = (PFN_vkCreateDevice)gipa(inst->handle, "vkCreateDevice");
     result = createDevice(physicalDevice, &createInfo, pAllocator, pDevice);
 
     if (result != VK_SUCCESS) {
@@ -467,7 +452,7 @@ DisplayX_CreateDevice(VkPhysicalDevice physicalDevice,
 
 	{
 		scoped_lock l(global_lock);
-    	deviceDispatch[GetKey(*pDevice)] = device;
+    	deviceMap[GetKey(*pDevice)] = device;
 	}
 	
 	return VK_SUCCESS;
@@ -481,7 +466,7 @@ DisplayX_GetDeviceQueue(VkDevice device,
 {
 	Logger::log("trace", "Calling vkGetDeviceQueue");
 	  
-	auto dev = deviceDispatch[GetKey(device)];
+	auto dev = getDevice(GetKey(device));
 	if (!dev)
 		return;
 		
@@ -493,19 +478,19 @@ DisplayX_GetDeviceQueue(VkDevice device,
 	      
 	{
 		scoped_lock l(global_lock);
-		queues[*pQueue] = queue;
+		queueMap[*pQueue] = queue;
 		dev->queueList.push_back(queue);
 	}
 }
 
 VK_LAYER_EXPORT void VKAPI_CALL
 DisplayX_GetDeviceQueue2(VkDevice device,
-							const VkDeviceQueueInfo2* pQueueInfo,
-							VkQueue *pQueue)
+						 const VkDeviceQueueInfo2* pQueueInfo,
+						 VkQueue *pQueue)
 {
 	Logger::log("trace", "Calling vkGetDeviceQueue2");
 	  
-	auto dev = deviceDispatch[GetKey(device)];
+	auto dev = getDevice(GetKey(device));
 	if (!dev)
 		return;
 		
@@ -517,7 +502,7 @@ DisplayX_GetDeviceQueue2(VkDevice device,
     
     {
     	scoped_lock l(global_lock);
-     	queues[*pQueue] = queue;
+     	queueMap[*pQueue] = queue;
      	dev->queueList.push_back(queue);
      }
 }
@@ -532,7 +517,7 @@ DisplayX_CreateSemaphore(VkDevice device,
 	VkResult result;
 	const VkExportSemaphoreCreateInfo *pExportInfo = nullptr;
 	
-	auto dev = deviceDispatch[GetKey(device)];
+	auto dev = getDevice(GetKey(device));
 	if (!dev)
 		return VK_ERROR_INITIALIZATION_FAILED;
 
@@ -560,7 +545,7 @@ DisplayX_CreateSemaphore(VkDevice device,
 
 	{
 		scoped_lock l(global_lock);
-		semaphores[*pSemaphore] = semaphore;
+		semaphoreMap[*pSemaphore] = semaphore;
 	}
 
 	return VK_SUCCESS;
@@ -573,14 +558,13 @@ DisplayX_DestroySemaphore(VkDevice device,
 {
 	Logger::log("trace", "vkDestroySemaphore");
 	
-	auto dev = deviceDispatch[GetKey(device)];
+	auto dev = getDevice(device);
 	if (!dev || !semaphore)
 		return;
 
 	scoped_lock l(global_lock);
 
-	semaphores.erase(semaphore);
-	
+	semaphoreMap.erase(semaphore);
 	dev->table.DestroySemaphore(device, semaphore, pAllocator);
 }
 
@@ -632,11 +616,31 @@ DisplayX_CreateXcbSurfaceKHR(VkInstance instance,
     						 VkSurfaceKHR* pSurface)
 {
 	Logger::log("trace","Calling vkCreateXcbSurfaceKHR");
-	  
+
 	struct fake_surface *fake_surf = new struct fake_surface;
-	fake_surf->conn = pCreateInfo->connection;
-	fake_surf->window = pCreateInfo->window;         
-	fake_surf->instance = instance;
+    fake_surf->conn = pCreateInfo->connection;
+    fake_surf->window = pCreateInfo->window;
+    fake_surf->instance = instance;
+    fake_surf->displayx_server_fd = socket(AF_UNIX, SOCK_SEQPACKET, 0);
+	      
+	struct sockaddr_un addr{};
+	addr.sun_family = AF_UNIX;
+	const char *sock_name = "displayx";
+	size_t name_len = strlen(sock_name);
+	memcpy(addr.sun_path + 1, sock_name, name_len);
+	addr.sun_path[0] = '\0';
+	socklen_t len = offsetof(struct sockaddr_un, sun_path) + 1 + name_len;
+	int res = connect(fake_surf->displayx_server_fd, (struct sockaddr *)&addr, len);
+	if (res == -1) {
+		Logger::log("error", "Failed to connect to DisplayX server, res %d", res);
+		return VK_ERROR_INITIALIZATION_FAILED;
+	}
+
+	struct epoll_event event{};
+	
+	event.data.fd = fake_surf->displayx_server_fd;
+	event.events = EPOLLIN;
+	epoll_ctl(epoll_fd, EPOLL_CTL_ADD, fake_surf->displayx_server_fd, &event);
 
 	const char *displayx_surface_format = getenv("DISPLAYX_SURFACE_FORMAT");
 	for (auto format : supportedFormats) {
@@ -681,11 +685,31 @@ DisplayX_CreateXlibSurfaceKHR(VkInstance instance,
 						 	  VkSurfaceKHR *pSurface)
 {
 	Logger::log("trace", "Calling vkCreateXlibSurfaceKHR");
-	
+
 	struct fake_surface *fake_surf = new struct fake_surface;
 	fake_surf->conn = XGetXCBConnection(pCreateInfo->dpy);
 	fake_surf->window = pCreateInfo->window;
 	fake_surf->instance = instance;
+	fake_surf->displayx_server_fd = socket(AF_UNIX, SOCK_SEQPACKET, 0);
+
+	struct sockaddr_un addr{};
+    addr.sun_family = AF_UNIX;
+    const char *sock_name = "displayx";
+    size_t name_len = strlen(sock_name);
+    memcpy(addr.sun_path + 1, sock_name, name_len);
+    addr.sun_path[0] = '\0';
+    socklen_t len = offsetof(struct sockaddr_un, sun_path) + 1 + name_len;
+    int res = connect(fake_surf->displayx_server_fd, (struct sockaddr *)&addr, len);
+    if (res == -1) {
+    	Logger::log("error", "Failed to connect to DisplayX server, res %d", res);
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+
+	struct epoll_event event{};
+
+	event.data.fd = fake_surf->displayx_server_fd;
+    event.events = EPOLLIN;
+    epoll_ctl(epoll_fd, EPOLL_CTL_ADD, fake_surf->displayx_server_fd, &event);
 
 	const char *displayx_surface_format = getenv("DISPLAYX_SURFACE_FORMAT");
 	for (auto format : supportedFormats) {
@@ -731,8 +755,13 @@ DisplayX_GetPhysicalDeviceSurfaceSupportKHR(VkPhysicalDevice physicalDevice,
     										   
 {
 	Logger::log("trace", "Calling vkGetPhysicalDeviceSurfaceSupportKHR");
+
+	VK_UNWRAP_NON_DISPATCHABLE_HANDLE(surface, struct fake_surface, fake_surface)
+	if (!fake_surface)
+		return VK_ERROR_INITIALIZATION_FAILED;
 	
 	*pSupported = VK_TRUE;
+
 	return VK_SUCCESS;	
 }
 
@@ -744,6 +773,8 @@ DisplayX_GetPhysicalDeviceSurfaceCapabilitiesKHR(VkPhysicalDevice physicalDevice
 	Logger::log("trace", "Calling vkGetPhysicalDeviceSurfaceCapabilitiesKHR");
 	
 	VK_UNWRAP_NON_DISPATCHABLE_HANDLE(surface, struct fake_surface, fake_surface)
+	if (!fake_surface)
+		return VK_ERROR_INITIALIZATION_FAILED;
 	
 	pSurfaceCapabilities->minImageCount = fake_surface->minImageCount;
 	pSurfaceCapabilities->maxImageCount = 0;
@@ -777,6 +808,8 @@ DisplayX_GetPhysicalDeviceSurfaceCapabilities2KHR(VkPhysicalDevice physicalDevic
 	Logger::log("trace", "Calling vkGetPhysicalDeviceSurfaceCapabilities2KHR");
 	
 	VK_UNWRAP_NON_DISPATCHABLE_HANDLE(pInfo->surface, struct fake_surface, fake_surface)
+	if (!fake_surface)
+		return VK_ERROR_INITIALIZATION_FAILED;
 
 	pSurfaceCapabilities->surfaceCapabilities.minImageCount = fake_surface->minImageCount;
 	pSurfaceCapabilities->surfaceCapabilities.maxImageCount = 0;
@@ -811,6 +844,8 @@ DisplayX_GetPhysicalDeviceSurfaceFormatsKHR(VkPhysicalDevice physicalDevice,
 	Logger::log("trace", "Calling vkGetPhysicalDeviceSurfaceFormatsKHR");
 
 	VK_UNWRAP_NON_DISPATCHABLE_HANDLE(surface, struct fake_surface, fake_surface)
+	if (!fake_surface)
+		return VK_ERROR_INITIALIZATION_FAILED;
 	
 	if (pSurfaceFormats == nullptr) {
 		*pSurfaceFormatCount = static_cast<uint32_t>(fake_surface->formats.size());
@@ -836,6 +871,8 @@ DisplayX_GetPhysicalDeviceSurfaceFormats2KHR(VkPhysicalDevice physicalDevice,
 	Logger::log("trace", "Calling vkGetPhysicalDeviceSurfaceFormats2KHR");
 
 	VK_UNWRAP_NON_DISPATCHABLE_HANDLE(pInfo->surface, struct fake_surface, fake_surface)
+	if (!fake_surface)
+		return VK_ERROR_INITIALIZATION_FAILED;
 	
 	if (pSurfaceFormats == nullptr) {
 		*pSurfaceFormatCount = static_cast<uint32_t>(fake_surface->formats.size());
@@ -863,6 +900,8 @@ DisplayX_GetPhysicalDeviceSurfacePresentModesKHR(VkPhysicalDevice physicalDevice
 	Logger::log("trace", "Calling vkGetPhysicalDeviceSurfacePresentModesKHR");
 
 	VK_UNWRAP_NON_DISPATCHABLE_HANDLE(surface, struct fake_surface, fake_surface)
+	if (!fake_surface)
+		return VK_ERROR_INITIALIZATION_FAILED;
 	
 	if (pPresentModes == nullptr) {
 		*pSurfacePresentModeCount = 1;
@@ -885,6 +924,8 @@ DisplayX_GetPhysicalDeviceSurfacePresentModes2EXT(VkPhysicalDevice physicalDevic
 	Logger::log("trace", "Calling vkGetPhysicalDeviceSurfacePresentModes2EXT");
 
    	VK_UNWRAP_NON_DISPATCHABLE_HANDLE(pSurfaceInfo->surface, struct fake_surface, fake_surface)
+   	if (!fake_surface)
+   		return VK_ERROR_INITIALIZATION_FAILED;
 
     if (pPresentModes == nullptr) {
     	*pPresentModeCount = 1;
@@ -906,22 +947,26 @@ DisplayX_DestroySurfaceKHR(VkInstance instance,
 	Logger::log("trace", "Calling vkDestroySurfaceKHR");
 	
 	VK_UNWRAP_NON_DISPATCHABLE_HANDLE(surface, struct fake_surface, fake_surface)
-
 	if (!fake_surface)
 		return;
 
 	scoped_lock l(global_lock);
 
 	Logger::log("info", "Destroying surface %p", fake_surface);
-	
+
+	shutdown(fake_surface->displayx_server_fd, SHUT_WR);
 	delete fake_surface;
 }
 
-static int pick_memory_index(VkInstance instance, VkPhysicalDevice physical, uint32_t memoryBits) {
+static uint32_t pick_memory_index(VkInstance instance, VkPhysicalDevice physical, uint32_t memoryBits) {
 	VkPhysicalDeviceMemoryProperties memoryProps{};
 	uint32_t idx;
 
-	instanceDispatch[GetKey(instance)].GetPhysicalDeviceMemoryProperties(physical, &memoryProps);
+	auto inst = getInstance(GetKey(instance));
+	if (!inst)
+		return UINT32_MAX;
+		
+	inst->table.GetPhysicalDeviceMemoryProperties(physical, &memoryProps);
 	
 	for (idx = 0; idx < memoryProps.memoryTypeCount; idx++) {
 		if (memoryBits & (1u << idx))
@@ -954,7 +999,7 @@ DisplayX_CreateSwapchainKHR(VkDevice device,
 
 	VK_UNWRAP_NON_DISPATCHABLE_HANDLE(pCreateInfo->surface, struct fake_surface , fake_surface);
 
-	auto dev = deviceDispatch[GetKey(device)];
+	auto dev = getDevice(GetKey(device));
 	if (!dev || !fake_surface)
 		return VK_ERROR_INITIALIZATION_FAILED;
 		
@@ -987,7 +1032,7 @@ DisplayX_CreateSwapchainKHR(VkDevice device,
 	memcpy(buf + 17, &swapchain->format, 4);
 	memcpy(buf + 21, &swapchain->colorSpace, 4);
 
-	int res = writeRequest(displayx_server_fd, buf, 25);
+	int res = writeRequest(fake_surface->displayx_server_fd, buf, 25);
 	if (res < 0)
     	return VK_ERROR_INITIALIZATION_FAILED;
 	
@@ -1085,7 +1130,7 @@ DisplayX_CreateSwapchainKHR(VkDevice device,
 		if (result != VK_SUCCESS)
 			return result;
 
-		ret = AHardwareBuffer_sendHandleToUnixSocket(fake_image->ahb, displayx_server_fd);
+		ret = AHardwareBuffer_sendHandleToUnixSocket(fake_image->ahb, fake_surface->displayx_server_fd);
 		if (ret != 0)
 			return VK_ERROR_OUT_OF_HOST_MEMORY;
 	
@@ -1098,7 +1143,7 @@ DisplayX_CreateSwapchainKHR(VkDevice device,
 
 	{
 		scoped_lock l(global_lock);
-		swapchains[swapchain->id] = swapchain;
+		swapchainMap[swapchain->id] = swapchain;
 	}
 	
 	return VK_SUCCESS;
@@ -1106,9 +1151,9 @@ DisplayX_CreateSwapchainKHR(VkDevice device,
 
 VK_LAYER_EXPORT VkResult VKAPI_CALL
 DisplayX_GetSwapchainImagesKHR(VkDevice device,
-								  VkSwapchainKHR swapchain,
-								  uint32_t* pSwapchainImageCount,
-								  VkImage* pSwapchainImages)
+							   VkSwapchainKHR swapchain,
+							   uint32_t* pSwapchainImageCount,
+							   VkImage* pSwapchainImages)
 {
 	Logger::log("trace", "Calling vkGetSwapchainImagesKHR");
 	
@@ -1163,7 +1208,7 @@ DisplayX_AcquireNextImageKHR(VkDevice device,
 	
 	VK_UNWRAP_NON_DISPATCHABLE_HANDLE(swapchain, struct fake_swapchain, fake_swapchain)
 
-	auto dev = deviceDispatch[GetKey(device)];
+	auto dev = getDevice(GetKey(device));
 	if (!dev || !fake_swapchain)
 		return VK_ERROR_INITIALIZATION_FAILED;
 	
@@ -1182,16 +1227,16 @@ DisplayX_AcquireNextImageKHR(VkDevice device,
 				}
 			}			
 		}
-		else {
-			auto index = fake_swapchain->currentImage;
-			fake_swapchain->images[index]->available = true;	
-		}
 
-		*pImageIndex = fake_swapchain->currentImage;
+		auto index = fake_swapchain->currentImage;
+		fake_swapchain->images[index]->available = false;
+		*pImageIndex = index;
+		
 		fake_swapchain->currentImage = (fake_swapchain->currentImage + 1) % fake_swapchain->imageCount;
 	}
 
     if (fence != VK_NULL_HANDLE || semaphore != VK_NULL_HANDLE) {
+    	scoped_lock l(global_lock);
         auto q = dev->queue;
         VkSubmitInfo submitInfo{};
         submitInfo.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
@@ -1213,7 +1258,7 @@ DisplayX_AcquireNextImage2KHR(VkDevice device,
 	
 	VK_UNWRAP_NON_DISPATCHABLE_HANDLE(pAcquireInfo->swapchain, struct fake_swapchain, fake_swapchain)
 
-	auto dev = deviceDispatch[GetKey(device)];
+	auto dev = getDevice(GetKey(device));
     if (!dev || !fake_swapchain) {
     	return VK_ERROR_INITIALIZATION_FAILED;
     }
@@ -1258,22 +1303,22 @@ DisplayX_AcquireNextImage2KHR(VkDevice device,
 
 VK_LAYER_EXPORT void VKAPI_CALL
 DisplayX_DestroySwapchainKHR(VkDevice device,
-								VkSwapchainKHR swapchain,
-								const VkAllocationCallbacks *pAllocator)
+							 VkSwapchainKHR swapchain,
+							 const VkAllocationCallbacks *pAllocator)
 {
 	Logger::log("trace", "Calling vkDestroySwapchainKHR");
 	
 	VK_UNWRAP_NON_DISPATCHABLE_HANDLE(swapchain, struct fake_swapchain, fake_swapchain)
-	auto dev = deviceDispatch[GetKey(device)];
+	auto dev = getDevice(GetKey(device));
 	
 	if (!fake_swapchain || !dev)
 		return;
 
 	dev->table.DeviceWaitIdle(device);
 
-	Logger::log("info", "Destroying swapchain %p", fake_swapchain);
-
 	scoped_lock l(global_lock);
+
+	Logger::log("info", "Destroying swapchain %p", fake_swapchain);
 	
 	for (uint32_t index = 0; index < fake_swapchain->images.size(); index++) {
 		auto swapchain_image = fake_swapchain->images[index];
@@ -1289,9 +1334,9 @@ DisplayX_DestroySwapchainKHR(VkDevice device,
 
 	memcpy(buf, &requestCode, 4);
 	memcpy(buf + 4, &fake_swapchain->id, 1);
-	writeRequest(displayx_server_fd, buf, 5);
+	writeRequest(fake_swapchain->surface->displayx_server_fd, buf, 5);
 
-	swapchains.erase(fake_swapchain->id);
+	swapchainMap.erase(fake_swapchain->id);
 	
 	id.destroy(fake_swapchain->id);
 
@@ -1307,7 +1352,9 @@ DisplayX_QueuePresentKHR(VkQueue queue,
 	int sync_fd = -1;
 	VkResult result;
 
-	auto q = queues[queue];
+	auto q = getQueue(queue);
+	if (!q)
+		return VK_ERROR_INITIALIZATION_FAILED;
 
 	auto structs = get_from_chain((VkBaseInStructure *)pPresentInfo, { VK_STRUCTURE_TYPE_PRESENT_ID_KHR });
 	if (structs.size() > 0)
@@ -1356,6 +1403,8 @@ DisplayX_QueuePresentKHR(VkQueue queue,
 
 	for (uint32_t i = 0; i < pPresentInfo->swapchainCount; i++) {
 		VK_UNWRAP_NON_DISPATCHABLE_HANDLE(pPresentInfo->pSwapchains[i], struct fake_swapchain, fake_swapchain);
+		if (!fake_swapchain)
+			return VK_ERROR_OUT_OF_DATE_KHR;
 
 		uint64_t present_id = UINT64_MAX;
 		uint32_t index = pPresentInfo->pImageIndices[i];
@@ -1371,11 +1420,9 @@ DisplayX_QueuePresentKHR(VkQueue queue,
 		memcpy(buf + 5, &index, 4);
 		memcpy(buf + 9, &present_id, 8);
 
-		int res = writeAncillaryRequest(displayx_server_fd, buf, 17, sync_fd);
+		int res = writeAncillaryRequest(fake_swapchain->surface->displayx_server_fd, buf, 17, sync_fd);
 		if (res < 0)
 			return VK_ERROR_SURFACE_LOST_KHR;
-
-		fake_swapchain->images[index]->available = false;
 	}
 
 	if (sync_fd >= 0)
@@ -1392,8 +1439,10 @@ DisplayX_WaitForPresentKHR(VkDevice device,
 {
 	Logger::log("trace", "Calling vkWaitForPresentKHR");
 	VK_UNWRAP_NON_DISPATCHABLE_HANDLE(swapchain, struct fake_swapchain, fake_swapchain)
+	if (!fake_swapchain)
+		return VK_ERROR_INITIALIZATION_FAILED;
 
-	if (fake_swapchain->presentId >= presentId || fake_swapchain->presentId == 0 || fake_swapchain->presentId == UINT64_MAX)
+	if (fake_swapchain->presentId >= presentId || fake_swapchain->presentId == 0)
     	return VK_SUCCESS;
     
 	unique_lock lock(fake_swapchain->presentMtx);
@@ -1420,7 +1469,7 @@ DisplayX_DestroyDevice(VkDevice device,
 {
 	Logger::log("trace", "Calling vkDestroyDevice");
 
-	auto dev = deviceDispatch[GetKey(device)];
+	auto dev = getDevice(GetKey(device));
 	if (!device || !dev)
 		return;
 
@@ -1431,13 +1480,11 @@ DisplayX_DestroyDevice(VkDevice device,
 	dev->table.DeviceWaitIdle(device);
 	
 	for (const auto& queue : dev->queueList) {
-		queues.erase(queue->handle);
+		queueMap.erase(queue->handle);
 	}
-	
 	dev->queueList.clear();
 	
-	deviceDispatch.erase(GetKey(device));
-
+	deviceMap.erase(GetKey(device));
 	dev->table.DestroyDevice(device, pAllocator);
 }
 
@@ -1447,7 +1494,8 @@ DisplayX_EnumerateInstanceLayerProperties(uint32_t *pPropertyCount,
 {
 	Logger::log("trace", "Calling vkEnumerateInstanceLayerProperties");
 	
-	if (pPropertyCount) *pPropertyCount = 1;
+	if (pPropertyCount) 
+		*pPropertyCount = 1;
 
 	if (pProperties) {
 		strcpy(pProperties->layerName, "VK_LAYER_DISPLAYX_display_x");
@@ -1479,7 +1527,8 @@ DisplayX_EnumerateInstanceExtensionProperties(const char *pLayerName,
 	if (pLayerName == nullptr || strcmp(pLayerName, "VK_LAYER_DISPLAYX_display_x"))
 		return VK_ERROR_LAYER_NOT_PRESENT;
 
-	if (pPropertyCount) *pPropertyCount = 2;
+	if (pPropertyCount) 
+		*pPropertyCount = 2;
 
 	if (pProperties) {
 		strcpy(pProperties[0].extensionName, "VK_KHR_xcb_surface");
@@ -1502,10 +1551,12 @@ DisplayX_EnumerateDeviceExtensionProperties(VkPhysicalDevice physicalDevice,
 	if (pLayerName == nullptr || strcmp(pLayerName, "VK_LAYER_DISPLAYX_display_x")) {
 		if (physicalDevice == VK_NULL_HANDLE)
 			return VK_SUCCESS;
-			
-    	scoped_lock l(global_lock);
 
-    	VkResult result = instanceDispatch[GetKey(physicalDevice)].EnumerateDeviceExtensionProperties(physicalDevice, pLayerName, pPropertyCount, pProperties);
+		auto inst = getInstance(GetKey(physicalDevice));
+		if (!inst)
+			return VK_ERROR_INITIALIZATION_FAILED;
+			
+    	VkResult result = inst->table.EnumerateDeviceExtensionProperties(physicalDevice, pLayerName, pPropertyCount, pProperties);
     	if (result != VK_SUCCESS) {
     		Logger::log("error", "Failed to query device extensions, result %d");
     		return result;
@@ -1524,7 +1575,9 @@ DisplayX_EnumerateDeviceExtensionProperties(VkPhysicalDevice physicalDevice,
     	return VK_SUCCESS;
    	}
 
-    if (pPropertyCount) *pPropertyCount = 0;
+    if (pPropertyCount) 
+    	*pPropertyCount = 0;
+    	
     return VK_SUCCESS;
 }
 
@@ -1551,7 +1604,10 @@ DisplayX_GetDeviceProcAddr(VkDevice device,
 
 	{
 		scoped_lock l(global_lock);
-		auto dev = deviceDispatch[GetKey(device)];
+		auto dev = getDevice(GetKey(device));
+		if (!dev)
+			return nullptr;
+			
 		return dev->table.GetDeviceProcAddr(device, pName);
 	}
 }
@@ -1581,7 +1637,10 @@ DisplayX_GetInstanceProcAddr(VkInstance instance,
 
 	{
 		scoped_lock l(global_lock);
-		VkLayerInstanceDispatchTable table = instanceDispatch[GetKey(instance)];
-		return table.GetInstanceProcAddr(instance, pName);
+		auto inst = getInstance(GetKey(instance));
+		if (!inst)
+			return nullptr;
+			
+		return inst->table.GetInstanceProcAddr(instance, pName);
 	}
 }

@@ -42,28 +42,33 @@ void* GetKey(T item) {
 #define VK_WRAP_NON_DISPATCHABLE_HANDLE(type, obj) ((type)(uintptr_t)(obj))
 #define VK_UNWRAP_NON_DISPATCHABLE_HANDLE(handle, type, variable) \
 	type *variable = (type *)(uintptr_t)handle;
-
-std::unordered_map<void *, VkLayerInstanceDispatchTable> instanceDispatch;
-std::unordered_map<void *, VkInstance> instanceMap;
-std::unordered_map<void *, std::shared_ptr<struct device>> deviceDispatch;                             
-std::unordered_map<uint8_t, struct fake_swapchain *> swapchains;
-std::unordered_map<VkQueue, std::shared_ptr<struct queue>> queues;
-std::unordered_map<VkSemaphore, std::shared_ptr<struct semaphore>> semaphores;
+	
+std::unordered_map<void *, std::shared_ptr<struct instance>> instanceMap;
+std::unordered_map<void *, std::shared_ptr<struct device>> deviceMap;                             
+std::unordered_map<uint8_t, struct fake_swapchain *> swapchainMap;
+std::unordered_map<VkQueue, std::shared_ptr<struct queue>> queueMap;
+std::unordered_map<VkSemaphore, std::shared_ptr<struct semaphore>> semaphoreMap;
 
 ID id;
 std::mutex global_lock;
 
 std::thread networkListeningThread;
-int displayx_server_fd;
 int epoll_fd;
 int stop_fd;
 
 typedef std::lock_guard<std::mutex> scoped_lock;
 typedef std::unique_lock<std::mutex> unique_lock;
 
+std::atomic_bool stopped;
+
 #define GETPROCADDR(func) \
 if (!strcmp(pName, "vk" #func)) \
     return (PFN_vkVoidFunction)&DisplayX_##func;
+
+struct instance {
+	VkInstance handle;
+	VkLayerInstanceDispatchTable table;
+};
 
 struct semaphore {
 	VkSemaphore handle;
@@ -84,6 +89,7 @@ struct device {
 
 struct fake_surface {
 	VkInstance instance;
+	int displayx_server_fd;
 	xcb_connection_t *conn;
 	xcb_window_t window;
 	std::vector<VkSurfaceFormatKHR> formats;
@@ -120,6 +126,46 @@ struct fake_swapchain {
 	std::mutex presentMtx;
 	std::condition_variable presentCv;
 };
+
+std::shared_ptr<struct instance> getInstance(void *instance) {
+	auto it = instanceMap.find(instance);
+	if (it == instanceMap.end())
+		return nullptr;
+
+	return it->second;
+}
+
+std::shared_ptr<struct device> getDevice(void *device) {
+	auto it = deviceMap.find(device);
+	if (it == deviceMap.end())
+		return nullptr;
+
+	return it->second;
+}
+
+struct fake_swapchain *getSwapchain(uint8_t id) {
+	auto it = swapchainMap.find(id);
+	if (it == swapchainMap.end())
+		return nullptr;
+
+	return it->second;
+}
+
+std::shared_ptr<struct queue> getQueue(VkQueue queue) {
+	auto it = queueMap.find(queue);
+	if (it == queueMap.end())
+		return nullptr;
+
+	return it->second;
+}
+
+std::shared_ptr<struct semaphore> getSemaphore(VkSemaphore semaphore) {
+	auto it = semaphoreMap.find(semaphore);
+	if (it == semaphoreMap.end())
+		return nullptr;
+
+	return it->second;
+}
 
 namespace DisplayXCodes {
 	static constexpr int CREATE_SWAPCHAIN = 1;
