@@ -632,7 +632,7 @@ static int get_min_image_count_for_present_mode(VkPresentModeKHR presentMode) {
 		case VK_PRESENT_MODE_MAILBOX_KHR:
 			return 3;
 		default:
-			return 1;
+			return 3;
 	}
 }
 
@@ -682,7 +682,7 @@ DisplayX_CreateXcbSurfaceKHR(VkInstance instance,
 
 	const char *displayx_present_mode = getenv("DISPLAYX_PRESENT_MODE");
 	if (!displayx_present_mode)
-		displayx_present_mode = "mailbox";
+		displayx_present_mode = "auto";
 
 	for (auto mode : supportedPresentModes) {
 		if (mode == VK_PRESENT_MODE_MAILBOX_KHR && !strcmp(displayx_present_mode, "fifo"))
@@ -691,10 +691,11 @@ DisplayX_CreateXcbSurfaceKHR(VkInstance instance,
 		 if (mode == VK_PRESENT_MODE_FIFO_KHR && !strcmp(displayx_present_mode, "mailbox"))
 		 	continue;
 
-		 fake_surf->presentMode = mode;
+		 fake_surf->presentModes.push_back(mode);
 	}
 
-	fake_surf->minImageCount = get_min_image_count_for_present_mode(fake_surf->presentMode);
+	fake_surf->displayx_present_mode = displayx_present_mode;
+	fake_surf->minImageCount = get_min_image_count_for_present_mode(fake_surf->presentModes[0]);
 
 	*pSurface = VK_WRAP_NON_DISPATCHABLE_HANDLE(VkSurfaceKHR, fake_surf);
 
@@ -751,7 +752,7 @@ DisplayX_CreateXlibSurfaceKHR(VkInstance instance,
 
 	const char *displayx_present_mode = getenv("DISPLAYX_PRESENT_MODE");
 	if (!displayx_present_mode)
-		displayx_present_mode = "mailbox";
+		displayx_present_mode = "auto";
 
 	for (auto mode : supportedPresentModes) {
 		if (mode == VK_PRESENT_MODE_MAILBOX_KHR && !strcmp(displayx_present_mode, "fifo"))
@@ -760,10 +761,11 @@ DisplayX_CreateXlibSurfaceKHR(VkInstance instance,
 		if (mode == VK_PRESENT_MODE_FIFO_KHR && !strcmp(displayx_present_mode, "mailbox"))
 			continue;
 
-		fake_surf->presentMode = mode;
+		fake_surf->presentModes.push_back(mode);
 	}
 
-	fake_surf->minImageCount = get_min_image_count_for_present_mode(fake_surf->presentMode);
+	fake_surf->displayx_present_mode = displayx_present_mode;
+	fake_surf->minImageCount = get_min_image_count_for_present_mode(fake_surf->presentModes[0]);
 
 	*pSurface = VK_WRAP_NON_DISPATCHABLE_HANDLE(VkSurfaceKHR, fake_surf);
 
@@ -931,15 +933,18 @@ DisplayX_GetPhysicalDeviceSurfacePresentModesKHR(VkPhysicalDevice physicalDevice
 		return VK_ERROR_INITIALIZATION_FAILED;
 	
 	if (pPresentModes == nullptr) {
-		*pSurfacePresentModeCount = 1;
+		*pSurfacePresentModeCount = static_cast<uint32_t>(fake_surface->presentModes.size());
 		return VK_SUCCESS;
 	}
 
-	*pSurfacePresentModeCount = 1;
+	auto count = *pSurfacePresentModeCount > fake_surface->presentModes.size() ? fake_surface->presentModes.size() : *pSurfacePresentModeCount;
 
-	pPresentModes[0] = fake_surface->presentMode;
+	for (uint32_t i = 0; i < count; i++)
+		pPresentModes[i] = fake_surface->presentModes[i];
+
+	*pSurfacePresentModeCount = count;
 	
-	return VK_SUCCESS;
+	return *pSurfacePresentModeCount < fake_surface->presentModes.size() ? VK_INCOMPLETE : VK_SUCCESS;
 }
 
 VK_LAYER_EXPORT VkResult VKAPI_CALL
@@ -955,15 +960,18 @@ DisplayX_GetPhysicalDeviceSurfacePresentModes2EXT(VkPhysicalDevice physicalDevic
    		return VK_ERROR_INITIALIZATION_FAILED;
 
     if (pPresentModes == nullptr) {
-    	*pPresentModeCount = 1;
+    	*pPresentModeCount = static_cast<uint32_t>(fake_surface->presentModes.size());
         return VK_SUCCESS;
  	}
 
- 	*pPresentModeCount = 1;
-
- 	pPresentModes[0] = fake_surface->presentMode;
+ 	auto count = *pPresentModeCount > fake_surface->presentModes.size() ? fake_surface->presentModes.size() : *pPresentModeCount;
+ 	
+	for (uint32_t i = 0; i < count; i++)
+		pPresentModes[i] = fake_surface->presentModes[i];
+		
+ 	*pPresentModeCount = count;
 	
-	return VK_SUCCESS;
+	return *pPresentModeCount < fake_surface->presentModes.size() ? VK_INCOMPLETE : VK_SUCCESS;
 }
 
 VK_LAYER_EXPORT void VKAPI_CALL
@@ -1033,13 +1041,26 @@ DisplayX_CreateSwapchainKHR(VkDevice device,
 	VkLayerDispatchTable table = dev->table;
 	
 	struct fake_swapchain *swapchain = new struct fake_swapchain;
+	if (!swapchain)
+		return VK_ERROR_OUT_OF_HOST_MEMORY;
+
+	if (fake_surface->displayx_present_mode == "auto") {
+		if (pCreateInfo->presentMode == VK_PRESENT_MODE_FIFO_RELAXED_KHR || pCreateInfo->presentMode == VK_PRESENT_MODE_IMMEDIATE_KHR)
+			swapchain->presentMode = VK_PRESENT_MODE_MAILBOX_KHR;
+		else
+			swapchain->presentMode = pCreateInfo->presentMode;
+
+		swapchain->imageCount = get_min_image_count_for_present_mode(static_cast<VkPresentModeKHR>(swapchain->presentMode)) + 1;
+	}
+	else {
+		swapchain->presentMode = fake_surface->presentModes[0];
+		swapchain->imageCount = fake_surface->minImageCount + 1;
+	}
 	
-	swapchain->imageCount = fake_surface->minImageCount + 1;
 	swapchain->format = pCreateInfo->imageFormat;
 	swapchain->colorSpace = pCreateInfo->imageColorSpace;
 	swapchain->width = pCreateInfo->imageExtent.width;
 	swapchain->height = pCreateInfo->imageExtent.height;
-	swapchain->presentMode = fake_surface->presentMode;
 	swapchain->device = dev;
 	swapchain->surface = fake_surface;
 	swapchain->currentImage = 0;

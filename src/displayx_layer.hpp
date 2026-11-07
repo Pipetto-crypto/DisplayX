@@ -93,7 +93,8 @@ struct fake_surface {
 	xcb_connection_t *conn;
 	xcb_window_t window;
 	std::vector<VkSurfaceFormatKHR> formats;
-	VkPresentModeKHR presentMode;
+	std::vector<VkPresentModeKHR> presentModes;
+	std::string displayx_present_mode;
 	uint32_t minImageCount;
 };
 
