@@ -1619,6 +1619,11 @@ DisplayX_EnumerateDeviceExtensionProperties(VkPhysicalDevice physicalDevice,
 	Logger::log("trace", "Calling vkEnumerateDeviceExtensionProperties");
 	
 	if (pLayerName == nullptr || strcmp(pLayerName, "VK_LAYER_DISPLAYX_display_x")) {
+		static int displayx_present_wait = -1;
+
+		if (displayx_present_wait == -1)
+			displayx_present_wait = getenv("DISPLAYX_PRESENT_WAIT") && atoi(getenv("DISPLAYX_PRESENT_WAIT"));
+			
 		if (physicalDevice == VK_NULL_HANDLE)
 			return VK_SUCCESS;
 
@@ -1628,20 +1633,36 @@ DisplayX_EnumerateDeviceExtensionProperties(VkPhysicalDevice physicalDevice,
 			
     	VkResult result = inst->table.EnumerateDeviceExtensionProperties(physicalDevice, pLayerName, pPropertyCount, pProperties);
     	if (result != VK_SUCCESS) {
-    		Logger::log("error", "Failed to query device extensions, result %d");
+    		Logger::log("error", "Failed to query device extensions, result %d", result);
     		return result;
     	}
 
     	if (pProperties) {
-    		for (uint32_t index = 0; index < *pPropertyCount; index++) {
-    			if (!strcmp(pProperties[index].extensionName, "VK_EXT_swapchain_maintenance1")) {
-    				Logger::log("info", "Disabling extension VK_EXT_swapchain_maintenance1");
-    				std::swap(pProperties[index], pProperties[*pPropertyCount - 1]);
-    				(*pPropertyCount)--;
-    				break;
-    			}
-    		}
+    		uint32_t writeIndex = 0;
+    		
+			for (uint32_t i = 0; i < *pPropertyCount; i++) {
+				if (!strcmp(pProperties[i].extensionName, VK_EXT_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME)) {
+					Logger::log("info", "Disabling extension VK_EXT_swapchain_maintenance1");
+					continue;
+				}
+				if (!strcmp(pProperties[i].extensionName, VK_KHR_PRESENT_WAIT_EXTENSION_NAME) && !displayx_present_wait) {
+					Logger::log("info", "Disabling extension VK_KHR_present_wait");
+					continue;
+				}
+				if (!strcmp(pProperties[i].extensionName, VK_KHR_PRESENT_ID_EXTENSION_NAME) && !displayx_present_wait) {
+					Logger::log("info", "Disabling extension VK_KHR_present_id");
+					continue;
+				}
+
+				if (writeIndex != i)
+					pProperties[writeIndex] = pProperties[i];
+
+				writeIndex++;
+			}
+
+			*pPropertyCount = writeIndex;
     	}
+    	
     	return VK_SUCCESS;
    	}
 
