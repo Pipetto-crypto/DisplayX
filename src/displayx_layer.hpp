@@ -175,4 +175,5 @@ namespace DisplayXCodes {
 	static constexpr int PRESENT = 3;
 	static constexpr int PRESENT_COMPLETE = 4;
 	static constexpr int RESET_STATE = 5;
+	static constexpr int HDR_METADATA = 6;
 }

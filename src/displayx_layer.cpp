@@ -617,7 +617,10 @@ const std::vector<VkSurfaceFormatKHR> supportedFormats = {
 	{ .format = VK_FORMAT_R8G8B8A8_UNORM, .colorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR },
 	{ .format = VK_FORMAT_B8G8R8A8_UNORM, .colorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR },
 	{ .format = VK_FORMAT_R8G8B8A8_SRGB, .colorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR },
-	{ .format = VK_FORMAT_B8G8R8A8_SRGB, .colorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR }
+	{ .format = VK_FORMAT_B8G8R8A8_SRGB, .colorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR },
+	{ .format = VK_FORMAT_R16G16B16A16_SFLOAT, .colorSpace = VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT },
+	{ .format = VK_FORMAT_A2B10G10R10_UNORM_PACK32, .colorSpace = VK_COLOR_SPACE_HDR10_ST2084_EXT }
+	
 };
 
 const std::vector<VkPresentModeKHR> supportedPresentModes = {
@@ -1019,9 +1022,61 @@ static int to_ahardwarebuffer_format(uint32_t format) {
         case VK_FORMAT_R8G8B8A8_SRGB:
         case VK_FORMAT_R8G8B8A8_UNORM:
             return AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM;
+        case VK_FORMAT_A2B10G10R10_UNORM_PACK32:
+        	return AHARDWAREBUFFER_FORMAT_R10G10B10A2_UNORM;
+        case VK_FORMAT_R16G16B16A16_SFLOAT:
+        	return AHARDWAREBUFFER_FORMAT_R16G16B16A16_FLOAT;
         default:
             return AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM;
     }
+}
+
+VK_LAYER_EXPORT void VKAPI_CALL
+DisplayX_SetHdrMetadataEXT(VkDevice device,
+						   uint32_t swapchainCount,
+						   const VkSwapchainKHR *pSwapchains,
+						   const VkHdrMetadataEXT *pMetadata)
+{
+	Logger::log("trace", "vkSetHdrMetadataEXT");
+	
+	int ret;
+
+	for (uint32_t i = 0; i < swapchainCount; i++) {
+		VK_UNWRAP_NON_DISPATCHABLE_HANDLE(pSwapchains[i], struct fake_swapchain, fake_swapchain)
+		if (!fake_swapchain)
+			continue;
+
+		char buf[64];
+
+		int requestCode = DisplayXCodes::HDR_METADATA;
+		memcpy(buf, &requestCode, 4);
+		memcpy(buf + 4, &fake_swapchain->id, 1);
+
+		size_t offset = 5;
+		
+#define SERIALIZE_METADATA(param) \
+	memcpy(buf + offset, param, sizeof(float)); \
+	offset += sizeof(float);
+	
+		SERIALIZE_METADATA(&pMetadata->displayPrimaryRed.x);
+		SERIALIZE_METADATA(&pMetadata->displayPrimaryRed.y);
+		SERIALIZE_METADATA(&pMetadata->displayPrimaryGreen.x);
+		SERIALIZE_METADATA(&pMetadata->displayPrimaryGreen.y);
+		SERIALIZE_METADATA(&pMetadata->displayPrimaryBlue.x);
+		SERIALIZE_METADATA(&pMetadata->displayPrimaryBlue.y);
+		SERIALIZE_METADATA(&pMetadata->whitePoint.x);
+		SERIALIZE_METADATA(&pMetadata->whitePoint.y);
+		SERIALIZE_METADATA(&pMetadata->maxLuminance);
+		SERIALIZE_METADATA(&pMetadata->minLuminance);
+		SERIALIZE_METADATA(&pMetadata->maxContentLightLevel);
+		SERIALIZE_METADATA(&pMetadata->maxFrameAverageLightLevel);
+		
+#undef SERIALIZE_METADATA		
+
+		ret = writeRequest(fake_swapchain->surface->displayx_server_fd, buf, 53);
+		if (ret < 0)
+			return;
+	}
 }
 
 VK_LAYER_EXPORT VkResult VKAPI_CALL
@@ -1667,7 +1722,14 @@ DisplayX_EnumerateDeviceExtensionProperties(VkPhysicalDevice physicalDevice,
    	}
 
     if (pPropertyCount) 
-    	*pPropertyCount = 0;
+    	*pPropertyCount = 2;
+
+    if (pProperties) {
+    	strcpy(pProperties[0].extensionName, VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME);
+    	pProperties[0].specVersion = 5;
+    	strcpy(pProperties[1].extensionName, VK_EXT_HDR_METADATA_EXTENSION_NAME);
+    	pProperties[1].specVersion = 3;
+    }
     	
     return VK_SUCCESS;
 }
@@ -1683,6 +1745,7 @@ DisplayX_GetDeviceProcAddr(VkDevice device,
 	GETPROCADDR(DestroySemaphore);
 	GETPROCADDR(EnumerateDeviceLayerProperties);
 	GETPROCADDR(EnumerateDeviceExtensionProperties);
+	GETPROCADDR(SetHdrMetadataEXT);
 	GETPROCADDR(CreateSwapchainKHR);
 	GETPROCADDR(DestroySwapchainKHR);
 	GETPROCADDR(GetSwapchainImagesKHR);
